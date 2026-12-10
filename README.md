@@ -13,7 +13,8 @@ base scheduler; it does not select the task, destination, or balancing instant.
 
 | Path | Purpose |
 |---|---|
-| `kernel-patches/` | TMAS Linux 7.3.6 series and stock-Linux research knobs |
+| `kernel-patches/` | TMAS x86 Linux 7.3.6 series and stock-Linux research knobs |
+| `kernel-patches/arm/` | Raspberry Pi Linux 6.18.58 ARM64 prototype patch |
 | `experiments/osdi-final/` | Paper-facing experiment and processing entry points |
 | `experiments/osdi-evaluation/` | Constructed oracle and Linux heuristic sweeps |
 | `experiments/tmas-evaluation/` | Shared TMAS micro/service harness |
@@ -98,6 +99,24 @@ The standalone stock-Linux motivation controls are
 `0001-linux-7.3.6-stock-cache-nice-tries-override.patch` and
 `0002-linux-7.3.6-stock-migration-cost-sysctl.patch`. Apply those to a separate,
 clean Linux 7.3.6 tree when collecting Linux-only knob sweeps.
+
+### ARM64 Raspberry Pi 5 kernel
+
+The ARM prototype is derived from the public `Tchoutcha/scam_arm` repository
+and uses `L1D_CACHE_INVAL` (`0x48`) as its cache-pressure signal. It targets the
+exact Raspberry Pi `rpi-6.18.y` commit documented by that repository:
+
+```bash
+git clone --branch rpi-6.18.y \
+  https://github.com/raspberrypi/linux.git linux-rpi
+git -C linux-rpi checkout 7bc8e3ebb16d7287ad155d8d33c01c04dda1ee3d
+
+make -C kernel-patches/arm LINUX_SRC="$PWD/linux-rpi" check
+make -C kernel-patches/arm LINUX_SRC="$PWD/linux-rpi" apply config build
+```
+
+See `kernel-patches/arm/README.md` for provenance, configuration, verification,
+and the original SCAM-named runtime controls retained by this prototype.
 
 ## 4. Configure the machine
 

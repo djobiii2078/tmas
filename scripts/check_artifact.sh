@@ -15,6 +15,9 @@ required=(
   kernel-patches/0010-tmas-wait-reduction-7.3.6.patch
   kernel-patches/0008-sched-cache-nice-tries-override-7.3.6.patch
   kernel-patches/0002-linux-7.3.6-stock-migration-cost-sysctl.patch
+  kernel-patches/arm/0001-sched-add-SCAM-migration-admission-for-arm64.patch
+  kernel-patches/arm/Makefile
+  kernel-patches/arm/README.md
   experiments/motivation/cache_opportunity.c
   experiments/tmas-evaluation/run_micro_matrix.sh
   experiments/metric-tournament/run_metric_tournament.sh
@@ -52,12 +55,12 @@ for src in experiments/motivation/*.c experiments/metric-tournament/*.c \
   cc "${cc_flags[@]}" "$src" -o "$tmp/$(basename "${src%.c}")"
 done
 
-for patch in kernel-patches/*.patch; do
+while IFS= read -r -d '' patch; do
   grep -q '^diff --git ' "$patch" || {
     echo "not a Git-style patch: $patch" >&2
     exit 1
   }
-done
+done < <(find kernel-patches -type f -name '*.patch' -print0)
 
 if find . -type d -name __pycache__ -print -quit | grep -q .; then
   echo 'artifact contains a Python cache directory' >&2

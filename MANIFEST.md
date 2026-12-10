@@ -7,6 +7,8 @@
 - Standalone stock-Linux migration-recency and cache-nice controls for the
   motivation sweep.
 - Patch application, configuration, and kernel build Makefile.
+- ARM64 Raspberry Pi 5 prototype generated from `Tchoutcha/scam_arm`, based
+  on Raspberry Pi Linux 6.18.58 commit `7bc8e3ebb16d`.
 
 ## Experiment campaigns
 
@@ -28,4 +30,3 @@
 
 The package excludes raw results, generated figures and tables, compiled
 benchmarks, Python caches, kernel trees, paper sources, and SSH credentials.
-

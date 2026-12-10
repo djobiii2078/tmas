@@ -1,0 +1,963 @@
+From 9d45d5ec1d676d90ab01806d8ea15b3808536dbb Mon Sep 17 00:00:00 2001
+From: Tchoutcha <tchoutchastella@gmail.com>
+Date: Thu, 10 Dec 2026 13:08:15 +0100
+Subject: [PATCH] sched: add SCAM migration admission for arm64
+
+Add the Raspberry Pi 5 ARM64 SCAM prototype using the architectural L1D_CACHE_INVAL PMU event (0x48), scheduler migration admission, optional refusal memory, sysctl controls, and per-task observability.
+
+Based-on: 7bc8e3ebb16d7287ad155d8d33c01c04dda1ee3d (Raspberry Pi rpi-6.18.y, Linux 6.18.58)
+---
+ arch/arm64/Kconfig               |   8 ++
+ arch/arm64/include/asm/pmc_llc.h |  18 +++
+ arch/arm64/kernel/Makefile       |   1 +
+ arch/arm64/kernel/pmc_llc.c      | 171 ++++++++++++++++++++++++
+ arch/x86/Kconfig                 |  11 ++
+ arch/x86/include/asm/pmc_llc.h   |  14 ++
+ arch/x86/kernel/Makefile         |   2 +
+ arch/x86/kernel/pmc_llc.c        | 126 ++++++++++++++++++
+ fs/proc/base.c                   |  39 ++++++
+ include/linux/sched.h            |   9 ++
+ kernel/fork.c                    |  13 ++
+ kernel/sched/core.c              | 111 ++++++++++++++++
+ kernel/sched/fair.c              | 214 +++++++++++++++++++++++++++++++
+ kernel/sched/sched.h             |  13 ++
+ 14 files changed, 750 insertions(+)
+ create mode 100644 arch/arm64/include/asm/pmc_llc.h
+ create mode 100644 arch/arm64/kernel/pmc_llc.c
+ create mode 100644 arch/x86/include/asm/pmc_llc.h
+ create mode 100644 arch/x86/kernel/pmc_llc.c
+
+diff --git a/arch/arm64/Kconfig b/arch/arm64/Kconfig
+index ba3e4c74e6..ca003a941d 100644
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -2546,3 +2546,11 @@ source "drivers/acpi/Kconfig"
+ source "arch/arm64/kvm/Kconfig"
+ 
+ source "kernel/livepatch/Kconfig"
++
++config SCHED_PMC_LLC
++	bool "Track L1D cache invalidations per task"
++	depends on ARM64 && PERF_EVENTS
++	default n
++	help
++	  Track L1D_CACHE_INVAL hardware events on each CPU and
++	  accumulate event deltas for the scheduler.
+diff --git a/arch/arm64/include/asm/pmc_llc.h b/arch/arm64/include/asm/pmc_llc.h
+new file mode 100644
+index 0000000000..e946d8ad26
+--- /dev/null
++++ b/arch/arm64/include/asm/pmc_llc.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/* arch/arm64/include/asm/pmc_llc.h */
++#ifndef _ASM_ARM64_PMC_LLC_H
++#define _ASM_ARM64_PMC_LLC_H
++
++#include <linux/types.h>
++
++#ifdef CONFIG_SCHED_PMC_LLC
++void pmc_llc_init_cpu(void);
++void pmc_llc_read(u64 *loads);
++void pmc_llc_reset(void);
++#else
++static inline void pmc_llc_init_cpu(void) {}
++static inline void pmc_llc_read(u64 *loads) {}
++static inline void pmc_llc_reset(void) {}
++#endif
++
++#endif /* _ASM_ARM64_PMC_LLC_H */
+diff --git a/arch/arm64/kernel/Makefile b/arch/arm64/kernel/Makefile
+index 7b574009f4..95931acc89 100644
+--- a/arch/arm64/kernel/Makefile
++++ b/arch/arm64/kernel/Makefile
+@@ -88,3 +88,4 @@ endif
+ 
+ # for cleaning
+ subdir- += vdso vdso32
++obj-$(CONFIG_SCHED_PMC_LLC) += pmc_llc.o
+diff --git a/arch/arm64/kernel/pmc_llc.c b/arch/arm64/kernel/pmc_llc.c
+new file mode 100644
+index 0000000000..c4251f7fa0
+--- /dev/null
++++ b/arch/arm64/kernel/pmc_llc.c
+@@ -0,0 +1,171 @@
++  #ifdef CONFIG_SCHED_PMC_LLC
++
++#include <linux/cpuhotplug.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/percpu.h>
++#include <linux/perf_event.h>
++#include <linux/printk.h>
++#include <linux/smp.h>
++#include <linux/string.h>
++
++#include <asm/pmc_llc.h>
++
++/*
++ * ARM64 PMU event:
++ * L1D_CACHE_INVAL, raw event code 0x48.
++ *
++ * The event is configured independently on each CPU.
++ *
++ * IMPORTANT: pmc_llc_init_cpu() and pmc_llc_reset() are called by
++ * kernel/sched/fair.c through on_each_cpu(), i.e. in IPI (atomic) context.
++ * perf_event_create_kernel_counter() allocates memory and
++ * perf_event_release_kernel() takes mutexes: neither can run there
++ * (see the comment in kernel/watchdog_perf.c: "memory will be allocated,
++ * call this in a per-CPU kthread").
++ *
++ * So the perf event is created / released by CPU hotplug callbacks
++ * (sleepable context, running on the target CPU), and init_cpu / reset
++ * only manage the delta snapshot, which is atomic-safe.
++ */
++#define ARM64_L1D_CACHE_INVAL_EVENT  0x48
++
++static DEFINE_PER_CPU(struct perf_event *, pmc_llc_event);
++static DEFINE_PER_CPU(u64, pmc_prev_l1d_cache_inval);
++
++/*
++ * pmc_llc_init_cpu - take the baseline snapshot on the current CPU.
++ *
++ * Atomic-safe (called from an IPI). Must run before pmc_llc_read().
++ */
++void pmc_llc_init_cpu(void)
++{
++	struct perf_event *event;
++	u64 initial_count = 0;
++
++	event = this_cpu_read(pmc_llc_event);
++	if (!event ||
++	    perf_event_read_local(event, &initial_count, NULL, NULL))
++		initial_count = 0;
++
++	/* Baseline for subsequent delta measurements. */
++	this_cpu_write(pmc_prev_l1d_cache_inval, initial_count);
++}
++
++/*
++ * pmc_llc_read - read the event delta since the previous call.
++ *
++ * @loads: output counter delta
++ *
++ * The scheduler calls this from its context-switch path.
++ * The caller must prevent migration/preemption while reading the
++ * per-CPU event and its previous snapshot.
++ */
++void pmc_llc_read(u64 *loads)
++{
++	struct perf_event *event;
++	u64 current_count = 0;
++	u64 previous_count;
++	int ret;
++
++	*loads = 0;
++
++	event = this_cpu_read(pmc_llc_event);
++	if (!event)
++		return;
++
++	ret = perf_event_read_local(event, &current_count, NULL, NULL);
++	if (ret)
++		return;
++
++	previous_count = this_cpu_read(pmc_prev_l1d_cache_inval);
++
++	*loads = current_count - previous_count;
++
++	this_cpu_write(pmc_prev_l1d_cache_inval, current_count);
++}
++
++/*
++ * pmc_llc_reset - clear the snapshot on the current CPU.
++ *
++ * Atomic-safe (called from an IPI). The perf event is NOT released here:
++ * it stays alive until the CPU goes offline. While tracking is disabled,
++ * core.c does not call pmc_llc_read().
++ */
++void pmc_llc_reset(void)
++{
++	this_cpu_write(pmc_prev_l1d_cache_inval, 0);
++}
++
++/* CPU hotplug "online": sleepable context, runs on @cpu. */
++static int pmc_llc_cpu_online(unsigned int cpu)
++{
++	struct perf_event_attr attr;
++	struct perf_event *event;
++
++	/* Avoid creating the event twice on the same CPU. */
++	if (per_cpu(pmc_llc_event, cpu))
++		return 0;
++
++	memset(&attr, 0, sizeof(attr));
++
++	attr.type = PERF_TYPE_RAW;
++	attr.size = sizeof(attr);
++	attr.config = ARM64_L1D_CACHE_INVAL_EVENT;
++
++	/* Start counting immediately, in user and kernel mode. */
++	attr.disabled = 0;
++	attr.exclude_user = 0;
++	attr.exclude_kernel = 0;
++	attr.exclude_hv = 1;
++
++	/* Keep this event scheduled on the CPU rather than multiplexing it. */
++	attr.pinned = 1;
++
++	event = perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
++	if (IS_ERR(event)) {
++		pr_err("sched_pmc_llc: cannot create L1D_CACHE_INVAL event on CPU %u: %ld\n",
++		       cpu, PTR_ERR(event));
++		per_cpu(pmc_llc_event, cpu) = NULL;
++		per_cpu(pmc_prev_l1d_cache_inval, cpu) = 0;
++		return 0;	/* not fatal: pmc_llc_read() returns 0 */
++	}
++
++	per_cpu(pmc_prev_l1d_cache_inval, cpu) = 0;
++	per_cpu(pmc_llc_event, cpu) = event;
++	pr_info("sched_pmc_llc: CPU %u: L1D_CACHE_INVAL (0x%x) ready\n",
++		cpu, ARM64_L1D_CACHE_INVAL_EVENT);
++	return 0;
++}
++
++/* CPU hotplug "offline": sleepable context, runs on @cpu. */
++static int pmc_llc_cpu_offline(unsigned int cpu)
++{
++	struct perf_event *event = per_cpu(pmc_llc_event, cpu);
++
++	/* Clear the pointer before releasing the event. */
++	per_cpu(pmc_llc_event, cpu) = NULL;
++	per_cpu(pmc_prev_l1d_cache_inval, cpu) = 0;
++
++	if (event)
++		perf_event_release_kernel(event);
++	return 0;
++}
++
++/*
++ * late_initcall: the arm_pmu driver must have probed before a PERF_TYPE_RAW
++ * event can be created. cpuhp_setup_state() also runs the online callback
++ * on every CPU that is already up.
++ */
++static int __init pmc_llc_setup(void)
++{
++	int ret;
++
++	ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "sched/pmc_llc:online",
++				pmc_llc_cpu_online, pmc_llc_cpu_offline);
++	return ret < 0 ? ret : 0;
++}
++late_initcall(pmc_llc_setup);
++
++#endif /* CONFIG_SCHED_PMC_LLC */
+diff --git a/arch/x86/Kconfig b/arch/x86/Kconfig
+index 8623c4a5ce..1256eabef9 100644
+--- a/arch/x86/Kconfig
++++ b/arch/x86/Kconfig
+@@ -1075,6 +1075,17 @@ config SCHED_MC_PRIO
+ 
+ 	  If unsure say Y here.
+ 
++config SCHED_PMC_LLC
++	bool "Track LLC load/miss PMC counters per task"
++	depends on X86 && PERF_EVENTS
++	default n
++	help
++	  Tracks LLC loads and LLC misses per task using hardware PMC
++	  counters on Intel processors. Accumulates counts at context
++	  switch time into task_struct.
++
++	  If unsure, say N.
++
+ config UP_LATE_INIT
+ 	def_bool y
+ 	depends on !SMP && X86_LOCAL_APIC
+diff --git a/arch/x86/include/asm/pmc_llc.h b/arch/x86/include/asm/pmc_llc.h
+new file mode 100644
+index 0000000000..fc701c8a11
+--- /dev/null
++++ b/arch/x86/include/asm/pmc_llc.h
+@@ -0,0 +1,14 @@
++#ifndef _ASM_X86_PMC_LLC_H
++#define _ASM_X86_PMC_LLC_H
++
++#ifdef CONFIG_SCHED_PMC_LLC
++void pmc_llc_init_cpu(void);
++void pmc_llc_read(u64 *loads);
++void pmc_llc_reset(void);
++#else
++static inline void pmc_llc_init_cpu(void) {}
++static inline void pmc_llc_read(u64 *loads) {}
++static inline void pmc_llc_reset(void) {}
++#endif
++
++#endif /* _ASM_X86_PMC_LLC_H */
+diff --git a/arch/x86/kernel/Makefile b/arch/x86/kernel/Makefile
+index 558b96d53e..c5bd415537 100644
+--- a/arch/x86/kernel/Makefile
++++ b/arch/x86/kernel/Makefile
+@@ -170,6 +170,8 @@ obj-$(CONFIG_X86_CET)			+= cet.o
+ 
+ obj-$(CONFIG_X86_USER_SHADOW_STACK)	+= shstk.o
+ 
++obj-$(CONFIG_SCHED_PMC_LLC) += pmc_llc.o
++
+ ###
+ # 64 bit specific files
+ ifeq ($(CONFIG_X86_64),y)
+diff --git a/arch/x86/kernel/pmc_llc.c b/arch/x86/kernel/pmc_llc.c
+new file mode 100644
+index 0000000000..79200fd985
+--- /dev/null
++++ b/arch/x86/kernel/pmc_llc.c
+@@ -0,0 +1,126 @@
++#ifdef CONFIG_SCHED_PMC_LLC
++
++#include <linux/percpu.h>
++#include <asm/msr.h>
++#include <linux/cpuhotplug.h>
++#include <linux/init.h>
++#include <asm/pmc_llc.h>
++
++/* IA32_PERFEVTSELx MSRs */
++#define MSR_PERFEVTSEL0		0x186
++// #define MSR_PERFEVTSEL1		0x187
++
++/* IA32_PMCx MSRs */
++#define MSR_PMC0		0xC1
++// #define MSR_PMC1		0xC2
++
++/*
++ * RDPMC indices for general-purpose counters.
++ * Counter N is addressed as N (0-based) via RDPMC.
++ */
++#define RDPMC_XSNP_HITM 		0	/* maps to PMC0 */
++// #define RDPMC_LLC_LOADS		0	/* maps to PMC0 */
++// #define RDPMC_LLC_MISSES	1	/* maps to PMC1 */
++
++/*
++ * MEM_LOAD_RETIRED.L3_HIT  - event 0xD1, umask 0x04
++ * MEM_LOAD_RETIRED.L3_MISS - event 0xD1, umask 0x20
++ *
++ * Bits:
++ *   [7:0]   event code
++ *   [15:8]  umask
++ *   [16]    USR (count in user mode)
++ *   [17]    OS  (count in kernel mode)
++ *   [22]    EN  (enable counter)
++ */
++#define XSNP_HITM_SEL   ((1ULL << 22) | (1ULL << 17) | (1ULL << 16) | \
++                         (0x04ULL << 8) | 0xD2ULL)
++// #define LLC_LOADS_SEL	((1ULL << 22) | (1ULL << 17) | (1ULL << 16) | (0x04ULL << 8) | 0xD1ULL)
++// #define LLC_MISSES_SEL	((1ULL << 22) | (1ULL << 17) | (1ULL << 16) | (0x20ULL << 8) | 0xD1ULL)
++
++/* Per-CPU previous counter snapshots for delta computation */
++// static DEFINE_PER_CPU(u64, pmc_llc_prev_loads);
++static DEFINE_PER_CPU(u64, pmc_prev_xsnp_hitm);
++// static DEFINE_PER_CPU(u64, pmc_llc_prev_misses);
++
++/*
++ * rdpmc_read - read a PMC via RDPMC instruction
++ * @idx: counter index (0-based general-purpose counter number)
++ *
++ * RDPMC is significantly faster than RDMSR: non-serializing, no VM-exit
++ * on bare metal, and does not require ring-0 when CR4.PCE is set.
++ *
++ * The hardware counter is 48 bits wide; upper 16 bits of edx are
++ * sign-extended from bit 47 and masked off here.
++ */
++static __always_inline u64 rdpmc_read(u32 idx)
++{
++	u32 lo, hi;
++
++	asm volatile("rdpmc" : "=a"(lo), "=d"(hi) : "c"(idx));
++	return ((u64)(hi & 0xFFFF) << 32) | lo;
++}
++
++/*
++ * pmc_llc_init_cpu - initialize LLC PMCs on the current CPU
++ *
++ * Zeros both counters, programs the event selectors, and initialises
++ * the per-CPU snapshots. Must be called once per CPU before any call
++ * to pmc_llc_read().
++ */
++void pmc_llc_init_cpu(void)
++{
++	wrmsrl(MSR_PMC0, 0ULL);
++	// wrmsrl(MSR_PMC1, 0ULL);
++
++	wrmsrl(MSR_PERFEVTSEL0, XSNP_HITM_SEL);
++	// wrmsrl(MSR_PERFEVTSEL1, LLC_MISSES_SEL);
++
++	__this_cpu_write(pmc_prev_xsnp_hitm,  0ULL);
++	// __this_cpu_write(pmc_llc_prev_misses, 0ULL);
++}
++
++/*
++ * pmc_llc_read - read LLC hit/miss deltas since the last call
++ * @loads:  out — number of LLC loads (hits) in the interval
++ * @misses: out — number of LLC misses in the interval
++ *
++ * Hot path: two RDPMC instructions + four per-CPU memory accesses.
++ * No WRMSR, no counter reset. Overflow-safe: unsigned subtraction
++ * wraps correctly across the 48-bit hardware rollover boundary,
++ * provided the call interval stays well below 2^48 events.
++ *
++ * Must be called with preemption disabled (scheduler context satisfies
++ * this) to ensure per-CPU snapshot consistency.
++ */
++void pmc_llc_read(u64 *loads)
++{
++	u64 cur_loads  = rdpmc_read(RDPMC_XSNP_HITM);
++	// u64 cur_misses = rdpmc_read(RDPMC_LLC_MISSES);
++
++	*loads  = cur_loads  - __this_cpu_read(pmc_prev_xsnp_hitm);
++	// *misses = cur_misses - __this_cpu_read(pmc_llc_prev_misses);
++
++	__this_cpu_write(pmc_prev_xsnp_hitm,  cur_loads);
++	// __this_cpu_write(pmc_llc_prev_misses, cur_misses);
++}
++
++/*
++ * pmc_llc_reset - disable and zero LLC PMCs on the current CPU
++ *
++ * Disables event selectors before zeroing counters to avoid counting
++ * during the reset window. Also clears the per-CPU snapshots so that
++ * a subsequent pmc_llc_init_cpu() starts from a clean state.
++ */
++void pmc_llc_reset(void)
++{
++	wrmsrl(MSR_PERFEVTSEL0, 0ULL);
++	// wrmsrl(MSR_PERFEVTSEL1, 0ULL);
++	wrmsrl(MSR_PMC0, 0ULL);
++	// wrmsrl(MSR_PMC1, 0ULL);
++
++	__this_cpu_write(pmc_prev_xsnp_hitm,  0ULL);
++	// __this_cpu_write(pmc_llc_prev_misses, 0ULL);
++}
++
++#endif /* CONFIG_SCHED_PMC_LLC */
+diff --git a/fs/proc/base.c b/fs/proc/base.c
+index c8d783f3b2..f217aa7f2c 100644
+--- a/fs/proc/base.c
++++ b/fs/proc/base.c
+@@ -3210,6 +3210,39 @@ static const struct file_operations proc_setgroups_operations = {
+ };
+ #endif /* CONFIG_USER_NS */
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++static int proc_llc_stats_show(struct seq_file *m, void *v)
++{
++	struct inode *inode = m->private;
++	struct task_struct *task = get_proc_task(inode);
++
++	if (!task)
++		return -ESRCH;
++
++	seq_printf(m, "llc_loads:  %llu\n", task->last_llc_loads);
++	// seq_printf(m, "llc_misses: %llu\n", task->last_llc_misses);
++	seq_printf(m, "total_llc_loads:  %llu\n", task->total_llc_loads);
++	// seq_printf(m, "total_llc_misses: %llu\n", task->total_llc_misses);
++	// seq_printf(m, "llc_loads_avg:  %llu\n", task->avg_llc_loads);
++	// seq_printf(m, "llc_misses_avg: %llu\n", task->avg_llc_misses);
++
++	put_task_struct(task);
++	return 0;
++}
++
++static int proc_llc_stats_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, proc_llc_stats_show, inode);
++}
++
++static const struct file_operations proc_llc_stats_fops = {
++	.open		= proc_llc_stats_open,
++	.read		= seq_read,
++	.llseek		= seq_lseek,
++	.release	= single_release,
++};
++#endif
++
+ static int proc_pid_personality(struct seq_file *m, struct pid_namespace *ns,
+ 				struct pid *pid, struct task_struct *task)
+ {
+@@ -3406,6 +3439,9 @@ static const struct pid_entry tgid_base_stuff[] = {
+ 	ONE("ksm_merging_pages",  S_IRUSR, proc_pid_ksm_merging_pages),
+ 	ONE("ksm_stat",  S_IRUSR, proc_pid_ksm_stat),
+ #endif
++#ifdef CONFIG_SCHED_PMC_LLC
++	REG("llc_stats", S_IRUGO, proc_llc_stats_fops),
++#endif
+ };
+ 
+ static int proc_tgid_base_readdir(struct file *file, struct dir_context *ctx)
+@@ -3742,6 +3778,9 @@ static const struct pid_entry tid_base_stuff[] = {
+ 	ONE("ksm_merging_pages",  S_IRUSR, proc_pid_ksm_merging_pages),
+ 	ONE("ksm_stat",  S_IRUSR, proc_pid_ksm_stat),
+ #endif
++#ifdef CONFIG_SCHED_PMC_LLC
++	REG("llc_stats", S_IRUGO, proc_llc_stats_fops),
++#endif
+ };
+ 
+ static int proc_tid_base_readdir(struct file *file, struct dir_context *ctx)
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index e20e0bd7e9..12738dfcdf 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1668,6 +1668,15 @@ struct task_struct {
+ 	struct unwind_task_info		unwind_info;
+ #endif
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++	u64				last_llc_loads;
++	u64				total_llc_loads;
++	/* SCAM, mémoire des refus (version B) */
++	unsigned long			llc_refus_fin;	/* jiffies : fin de la fenêtre de « non » mémorisé */
++	int				llc_refus_cpu;	/* cœur refusé ; la mémoire ne vaut que pour lui */
++	u8				llc_refus_n;	/* refus de suite vers ce cœur */
++#endif
++
+ 	/* CPU-specific state of this task: */
+ 	struct thread_struct		thread;
+ 
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 7be5736d44..84e7c71853 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -2105,6 +2105,19 @@ __latent_entropy struct task_struct *copy_process(
+ 	p->psi_flags = 0;
+ #endif
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++	p->last_llc_loads = 0;
++	p->total_llc_loads = 0;
++	p->llc_refus_fin = 0;
++	p->llc_refus_cpu = -1;
++	p->llc_refus_n = 0;
++	// p->last_llc_misses = 0;
++	// p->total_llc_misses = 0;
++	// p->avg_llc_loads = 0;
++	// p->avg_llc_misses = 0;
++	// p->last_llc_sum_exec_runtime = p->se.sum_exec_runtime;
++#endif
++
+ 	task_io_accounting_init(&p->ioac);
+ 	acct_clear_integrals(p);
+ 
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index dbd871c623..e5b99d9d3e 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -100,6 +100,10 @@
+ #include "../smpboot.h"
+ #include "../locking/mutex.h"
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++#include <asm/pmc_llc.h>
++#endif
++
+ EXPORT_TRACEPOINT_SYMBOL_GPL(ipi_send_cpu);
+ EXPORT_TRACEPOINT_SYMBOL_GPL(ipi_send_cpumask);
+ 
+@@ -4635,6 +4639,77 @@ static int sysctl_schedstats(const struct ctl_table *table, int write, void *buf
+ 
+ #ifdef CONFIG_SYSCTL
+ static const struct ctl_table sched_core_sysctls[] = {
++#ifdef CONFIG_SCHED_PMC_LLC
++	{
++		.procname	= "sched_llc_trace",
++		.data		= &sysctl_sched_llc_trace,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "sched_llc_vs_sched",
++		.data		= &sysctl_sched_llc_vs_sched,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= sysctl_sched_llc_vs_sched_handler,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_THREE,
++	},
++	{
++		.procname	= "sched_llc_vs_sched_enable",
++		.data		= &sysctl_sched_llc_vs_sched_enable,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE,
++	},
++	{
++		.procname	= "sched_llc_cache_miss_cost_cycles",
++		.data		= &sysctl_sched_llc_cache_miss_cost_cycles,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "sched_llc_mig_latency_ns",
++		.data		= &sysctl_sched_llc_mig_latency_ns,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "sched_llc_use_util_load",
++		.data		= &sysctl_sched_llc_use_util_load,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++	},
++	{
++		.procname	= "sched_llc_refus_max",
++		.data		= &sysctl_sched_llc_refus_max,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE_HUNDRED,
++	},
++	{
++		.procname	= "sched_llc_refus_jiffies",
++		.data		= &sysctl_sched_llc_refus_jiffies,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ZERO,
++		.extra2		= SYSCTL_ONE_HUNDRED,
++	},
++#endif
+ #ifdef CONFIG_SCHEDSTATS
+ 	{
+ 		.procname       = "sched_schedstats",
+@@ -5119,6 +5194,39 @@ static inline void kmap_local_sched_in(void)
+ #endif
+ }
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++extern unsigned int sysctl_sched_llc_vs_sched; /* disabled by default */
++// int __cnt_freq = 0;
++
++static void pmc_llc_track_on_switch(struct task_struct *prev,
++			struct task_struct *next)
++{
++	if (!sysctl_sched_llc_vs_sched) {
++		return;
++	}
++
++	// if (__cnt_freq) {
++	// 	__cnt_freq = 0;
++	// 	return;
++	// }else
++	// 	__cnt_freq = 1;
++
++	u64 loads;
++
++	/* Read and zero the hardware counters.
++	 * Since we zero on read, the values ARE the delta since last switch.
++	 * No snapshot or per-task baseline needed.
++	 */
++	pmc_llc_read(&loads);
++
++	prev->total_llc_loads  += loads;
++	prev->last_llc_loads  = loads;
++
++	if (sysctl_sched_llc_trace)
++		trace_printk("PMC_LLC: prev_pid=%d prev_core=%d next_pid=%d next_core=%d loads: %llu\n", prev->pid, prev->on_cpu, next->pid, next->on_cpu, loads);
++}
++#endif
++
+ /**
+  * prepare_task_switch - prepare to switch tasks
+  * @rq: the runqueue preparing to switch
+@@ -5144,6 +5252,9 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
+ 	kmap_local_sched_out();
+ 	prepare_task(next);
+ 	prepare_arch_switch(next);
++#ifdef CONFIG_SCHED_PMC_LLC
++	pmc_llc_track_on_switch(prev, next);
++#endif
+ }
+ 
+ /**
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 67e8c2065d..aa7d8fe50f 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -58,6 +58,10 @@
+ #include "stats.h"
+ #include "autogroup.h"
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++#include <asm/pmc_llc.h>
++#endif
++
+ /*
+  * The initial- and re-scaling of tunables is configurable
+  *
+@@ -8727,6 +8731,202 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
+ 	return target;
+ }
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++
++/* Cost of a single LLC miss in nanoseconds:
++ * ~200 cycles * (1,000,000 / cpu_khz) ns/cycle
++ * cpu_khz is in kHz so 1 cycle = 1,000,000/cpu_khz ns
++ */
++#define CACHE_MISS_COST_CYCLES		800ULL
++
++/* Migration latency cost in ns (~10us) */
++#define MIG_LATENCY_NS			100000ULL
++
++/* If task is owed more than this in lag (ns), fairness trumps cache cost */
++#define LAG_OVERRIDE_NS			100000ULL  /* 0.1ms */
++
++/* Minimum LLC load rate to consider a task cache-sensitive.
++ * Units: loads/ns scaled <<10. Value of (1<<10) = 1 load/ns.
++ * Tasks below this threshold are not worth pinning.
++ */
++#define LLC_LOAD_RATE_MIN  (5ULL)
++
++/* Maximum miss ratio (0..1024) to consider cache worth preserving.
++ * 512 = 50% miss rate. Above this the cache is more cold than warm.
++ */
++#define LLC_MISS_RATIO_MAX 1024ULL
++
++unsigned int sysctl_sched_llc_vs_sched = 0; /* disabled by default */
++unsigned int sysctl_sched_llc_vs_sched_enable = 1; /* enable heuristic */
++unsigned int sysctl_sched_llc_cache_miss_cost_cycles = CACHE_MISS_COST_CYCLES;
++unsigned int sysctl_sched_llc_mig_latency_ns = MIG_LATENCY_NS;
++unsigned int sysctl_sched_llc_use_util_load = 1;
++unsigned int sysctl_sched_llc_trace = 0; /* trace_printk de SCAM, désactivé par défaut */
++
++/* SCAM : constantes du calcul, précalculées par CPU (pas de verrou : chaque CPU a sa copie). */
++struct scam_consts {
++	u64 slice_ns;
++	unsigned int cost_cycles;
++	unsigned int mig_latency_ns;
++	u64 k24;          /* cache_cost = (xhitm * k24) >> 24 */
++	u64 mig_lat_load; /* mig_latency_ns * 1024 / slice_ns */
++};
++static DEFINE_PER_CPU(struct scam_consts, scam_consts);
++unsigned int sysctl_sched_llc_refus_max = 0;     /* mémoire des refus : 0 = éteinte */
++unsigned int sysctl_sched_llc_refus_jiffies = 2; /* durée de la fenêtre (HZ=250 : 4 à 8 ms) */
++
++static void pmc_llc_init_cpu_ipi(void *info)
++{
++	pmc_llc_init_cpu();
++}
++
++static void pmc_llc_reset_cpu_ipi(void *info)
++{
++	pmc_llc_reset();
++}
++
++int sysctl_sched_llc_vs_sched_handler(const struct ctl_table *table, int write,
++				      void *buffer, size_t *lenp,
++				      loff_t *ppos)
++{
++	int ret;
++	unsigned int old_val = sysctl_sched_llc_vs_sched;
++
++	/* do the actual read/write of the sysctl value */
++	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
++	if (ret || !write)
++		return ret;
++
++	if (old_val == sysctl_sched_llc_vs_sched)
++		return 0;
++
++	if (sysctl_sched_llc_vs_sched) {
++		/* toggled ON: program PMC registers on all CPUs */
++		pr_info("sched_llc_vs_sched: enabling LLC tracking\n");
++		on_each_cpu(pmc_llc_init_cpu_ipi, NULL, 1);
++	} else {
++		/* toggled OFF: disable PMC registers on all CPUs */
++		pr_info("sched_llc_vs_sched: disabling LLC tracking\n");
++		on_each_cpu(pmc_llc_reset_cpu_ipi, NULL, 1);
++	}
++
++	return 0;
++}
++
++
++#ifndef CONFIG_X86
++static const unsigned int cpu_khz = 2400000; /* Cortex-A76 du Pi 5, valeur fixe */
++#endif
++
++static int task_llc_vs_sched(struct task_struct *p, int prev_cpu, int dst_cpu, int wake)
++{
++	if (!sysctl_sched_llc_vs_sched)
++		return 0;
++	if (p->sched_class != &fair_sched_class)
++		return 0;
++	if (unlikely(task_has_idle_policy(p)))
++		return 0;
++	/* SCAM (1) : pas de décision si le fil reste sur son cœur (le bloquer ne changerait rien) */
++	if (prev_cpu == dst_cpu)
++		return 0;
++	/* Mémoire des refus : après N refus de suite pour ce fil (quel que soit le cœur proposé), répondre
++	 * « non » sans recalculer tant que la fenêtre n'est pas finie. Les propositions « même cœur »
++	 * (sans effet sur le placement) ne lisent pas la mémoire. */
++	if (sysctl_sched_llc_refus_max && sysctl_sched_llc_vs_sched_enable &&
++	    prev_cpu != dst_cpu &&
++	    p->llc_refus_n >= sysctl_sched_llc_refus_max &&
++	    time_before(jiffies, p->llc_refus_fin)) {
++		if (sysctl_sched_llc_trace)
++			trace_printk("SCAM memoire: src_cpu=%d dst_cpu=%d n=%u comm=%s pid=%d\n",
++				prev_cpu, dst_cpu, p->llc_refus_n, p->comm, p->pid);
++		return 1;
++	}
++	// if (!cpus_share_cache(prev_cpu, dst_cpu))
++	// 	return 0;
++
++	u64 src_load = 0;
++	u64 dst_load = 0;
++	s64 imbalance;
++	int block_migration;
++
++	/* SCAM (2) : constantes précalculées, une multiplication au lieu de deux divisions 64 bits */
++	struct scam_consts *c = this_cpu_ptr(&scam_consts);
++	unsigned int cost = READ_ONCE(sysctl_sched_llc_cache_miss_cost_cycles);
++	unsigned int mig  = READ_ONCE(sysctl_sched_llc_mig_latency_ns);
++	u64 slice_ns = p->se.slice ? p->se.slice : normalized_sysctl_sched_base_slice;
++
++	if (unlikely(c->slice_ns != slice_ns || c->cost_cycles != cost || c->mig_latency_ns != mig)) {
++		c->slice_ns = slice_ns;
++		c->cost_cycles = cost;
++		c->mig_latency_ns = mig;
++		c->k24 = div64_u64(((u64)cost * 1024000000ULL) << 24, (u64)cpu_khz * slice_ns);
++		c->mig_lat_load = div64_u64((u64)mig * 1024, slice_ns);
++	}
++	u64 last_llc_loads = p->last_llc_loads;
++	u64 cache_cost     = (last_llc_loads * c->k24) >> 24;
++	u64 mig_lat_load   = c->mig_lat_load;
++	u64 mig_overhead   = cache_cost + mig_lat_load;
++
++	/* Charge : v1 = util_avg (si use_util_load), sinon load_avg ; v3 au réveil = nombre de tâches en file
++	 * (1 tâche ~ 1 tranche = 1024, même unité que les coûts). On lit d'abord le cœur de départ. */
++	if (sysctl_sched_llc_vs_sched == 3 && wake)
++		src_load = (u64)READ_ONCE(cpu_rq(prev_cpu)->nr_running) * 1024;
++	else if (sysctl_sched_llc_use_util_load && sysctl_sched_llc_vs_sched < 2)
++		src_load = cpu_rq(prev_cpu)->cfs.avg.util_avg;
++	else
++		src_load = cpu_rq(prev_cpu)->cfs.avg.load_avg;
++
++	if (src_load <= mig_overhead && !sysctl_sched_llc_trace) {
++		/* SCAM (3) : dst_load >= 0, donc imbalance <= src_load <= mig_overhead : refus certain,
++		 * sans lire la file du cœur d'arrivée. */
++		imbalance = (s64)src_load;
++		block_migration = 1;
++	} else {
++		if (sysctl_sched_llc_vs_sched == 3 && wake)
++			dst_load = (u64)READ_ONCE(cpu_rq(dst_cpu)->nr_running) * 1024;
++		else if (sysctl_sched_llc_use_util_load && sysctl_sched_llc_vs_sched < 2)
++			dst_load = cpu_rq(dst_cpu)->cfs.avg.util_avg;
++		else
++			dst_load = cpu_rq(dst_cpu)->cfs.avg.load_avg;
++		imbalance = (s64)src_load - (s64)dst_load;
++		block_migration = imbalance <= (s64)mig_overhead;
++		/* Arrondi : (xhitm * K) >> 24 peut être inférieur au calcul exact d'au plus (xhitm >> 24) + 1.
++		 * Si l'écart tombe dans cette petite zone, on refait le calcul exact : décisions identiques. */
++		if (!block_migration &&
++		    imbalance <= (s64)(mig_overhead + (last_llc_loads >> 24) + 2)) {
++			cache_cost = div64_u64(last_llc_loads * cost * 1024000000ULL, (u64)cpu_khz * slice_ns);
++			mig_overhead = cache_cost + mig_lat_load;
++			block_migration = imbalance <= (s64)mig_overhead;
++		}
++	}
++
++	/* Mémoire des refus (version B) : mise à jour après une décision calculée.
++	 * Courses possibles entre CPU sur ces champs : sans gravité (heuristique). */
++	if (sysctl_sched_llc_refus_max && sysctl_sched_llc_vs_sched_enable &&
++	    prev_cpu != dst_cpu) {		/* « même cœur » : ne compte pas */
++		if (block_migration) {
++			p->llc_refus_cpu = dst_cpu;	/* dernier cœur refusé (pour information seulement) */
++			if (p->llc_refus_n < 255)
++				p->llc_refus_n++;
++			if (p->llc_refus_n >= sysctl_sched_llc_refus_max)
++				p->llc_refus_fin = jiffies + sysctl_sched_llc_refus_jiffies;
++		} else {
++			p->llc_refus_n = 0;
++		}
++	}
++
++	if (sysctl_sched_llc_trace)
++		trace_printk("LLC vs Sched: src_cpu=%d dst_cpu=%d src_load=%llu dst_load=%llu xhitm=%llu imbalance=%lld cache_cost=%llu mig_lat_load=%llu mig_overhead=%llu block_migration=%d comm=%s pid=%d\n",
++		prev_cpu, dst_cpu, src_load, dst_load, last_llc_loads, imbalance, cache_cost, mig_lat_load, mig_overhead, block_migration, p->comm, p->pid);
++
++	/* 1 = block migration, 0 = allow migration */
++	if (!sysctl_sched_llc_vs_sched_enable)
++		return 0;
++	else
++		return block_migration;
++}
++#endif /* CONFIG_SCHED_PMC_LLC */
++
+ /*
+  * select_task_rq_fair: Select target runqueue for the waking task in domains
+  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
+@@ -8802,6 +9002,11 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 		/* Fast path */
+ 		new_cpu = select_idle_sibling(p, prev_cpu, new_cpu);
+ 	}
++
++	if ((sysctl_sched_llc_vs_sched < 2 || (wake_flags & WF_TTWU)) &&
++	    task_llc_vs_sched(p, prev_cpu, new_cpu, 1))
++		new_cpu = prev_cpu;
++
+ 	rcu_read_unlock();
+ 
+ 	return new_cpu;
+@@ -9739,6 +9944,15 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
+ 		return 0;
+ 	}
+ 
++	#ifdef CONFIG_SCHED_PMC_LLC
++	/* SCAM v2 : soupape de sécurité, Linux garde le dernier mot si l'équilibrage échoue */
++	if (!(sysctl_sched_llc_vs_sched >= 2 &&
++	      ((env->flags & LBF_ACTIVE_LB) ||
++	       env->sd->nr_balance_failed > env->sd->cache_nice_tries)) &&
++	    task_llc_vs_sched(p, env->src_cpu, env->dst_cpu, 0))
++		return 0;
++	#endif
++
+ 	/*
+ 	 * Aggressive migration if:
+ 	 * 1) active balance
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 0f29def728..35328451ac 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3833,6 +3833,19 @@ static inline void task_tick_mm_cid(struct rq *rq, struct task_struct *curr) { }
+ static inline void init_sched_mm_cid(struct task_struct *t) { }
+ #endif /* !CONFIG_SCHED_MM_CID */
+ 
++#ifdef CONFIG_SCHED_PMC_LLC
++extern unsigned int sysctl_sched_llc_vs_sched;
++extern int sysctl_sched_llc_vs_sched_handler(const struct ctl_table *table, int write,
++		void *buffer, size_t *lenp, loff_t *ppos);
++extern unsigned int sysctl_sched_llc_vs_sched_enable;
++extern unsigned int sysctl_sched_llc_cache_miss_cost_cycles;
++extern unsigned int sysctl_sched_llc_mig_latency_ns;
++extern unsigned int sysctl_sched_llc_use_util_load;
++extern unsigned int sysctl_sched_llc_trace;
++extern unsigned int sysctl_sched_llc_refus_max;
++extern unsigned int sysctl_sched_llc_refus_jiffies;
++#endif
++
+ extern u64 avg_vruntime(struct cfs_rq *cfs_rq);
+ extern int entity_eligible(struct cfs_rq *cfs_rq, struct sched_entity *se);
+ static inline
