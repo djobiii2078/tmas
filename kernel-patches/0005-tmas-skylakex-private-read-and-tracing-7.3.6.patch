@@ -1,0 +1,669 @@
+From 9c7f4b1ae41f5af50736ad444752ce35ca3f7b45 Mon Sep 17 00:00:00 2001
+From: TMAS Authors <tmas@example.com>
+Date: Sun, 30 Nov 2026 12:00:00 +0100
+Subject: [PATCH] sched/tmas: wire Intel private-read PMU and tracing
+
+Incremental patch for Linux 7.3.6 after:
+  0001-tmas-linux-7.3.6-eevdf-and-sched-ext.patch
+  0004-tmas-supported-rule-7.3.6.patch
+
+Add model-specific Haswell-X and Skylake-X PMU profiles for private-read
+cache state, expose decision accounting through a compact trace record, and
+make the supported-rule admission decision use measured private and coherence
+costs.
+
+---
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 09a76a2538e07087f26930fc823ffa4ca79c0f4b..22f2737b491d4fdaa1f6f62069cd8c6e3e35e783 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -832,6 +832,37 @@ struct task_ipi_mask {
+ struct task_ipi_mask { };
+ #endif
+ 
++#ifdef CONFIG_SCHED_TMAS
++/*
++ * Keep the TMAS tracepoint prototype small.  Trace events exposed to BPF are
++ * limited to 16 arguments, so pass this decision record as one pointer rather
++ * than expanding every field in TP_PROTO/TP_ARGS.
++ */
++struct tmas_decision_trace {
++	u64	src_load;
++	u64	dst_load;
++	u64	pressure;
++	s64	imbalance;
++	u64	cache_cost;
++	u64	fixed_cost;
++	u64	total_cost;
++	u64	benefit;
++	u64	private_cost;
++	u64	coherence_cost;
++	u64	l1_replacements;
++	u64	l2_demand_hits;
++	u32	context;
++	int	src_cpu;
++	int	dst_cpu;
++	u8	path;
++	u8	block;
++	u8	memoized;
++	u8	enforced;
++	u8	streak;
++	u8	reuse_left;
++};
++#endif
++
+ struct task_struct {
+ #ifdef CONFIG_THREAD_INFO_IN_TASK
+ 	/*
+@@ -890,6 +921,8 @@ struct task_struct {
+ #ifdef CONFIG_SCHED_TMAS
+ 	u64				tmas_private_cost_ns;
+ 	u64				tmas_coherence_cost_ns;
++	u64				tmas_l1_replacements;
++	u64				tmas_l2_demand_hits;
+ 	u32				tmas_dm_context;
+ 	u8				tmas_dm_last;
+ 	u8				tmas_dm_streak;
+diff --git a/include/trace/events/sched.h b/include/trace/events/sched.h
+index 535860581f15949a2c4d368c92fde05ca3960627..de1e7ae575446a6d79f65de1adaff829cb32786a 100644
+--- a/include/trace/events/sched.h
++++ b/include/trace/events/sched.h
+@@ -721,6 +721,79 @@ DEFINE_EVENT(sched_numa_pair_template, sched_swap_numa,
+ 	TP_ARGS(src_tsk, src_cpu, dst_tsk, dst_cpu)
+ );
+ 
++#endif /* CONFIG_NUMA_BALANCING */
++
++#ifdef CONFIG_SCHED_TMAS
++TRACE_EVENT(sched_tmas_decision,
++
++	TP_PROTO(struct task_struct *p, const struct tmas_decision_trace *d),
++
++	TP_ARGS(p, d),
++
++	TP_STRUCT__entry(
++		__field(pid_t, pid)
++		__field(u8, path)
++		__field(int, src_cpu)
++		__field(int, dst_cpu)
++		__field(u64, src_load)
++		__field(u64, dst_load)
++		__field(u64, pressure)
++		__field(s64, imbalance)
++		__field(u64, cache_cost)
++		__field(u64, fixed_cost)
++		__field(u64, total_cost)
++		__field(u8, block)
++		__field(u8, memoized)
++		__field(u8, enforced)
++		__field(u8, streak)
++		__field(u8, reuse_left)
++		__field(u32, context)
++		__field(u64, benefit)
++		__field(u64, private_cost)
++		__field(u64, coherence_cost)
++		__field(u64, l1_replacements)
++		__field(u64, l2_demand_hits)
++	),
++
++	TP_fast_assign(
++		__entry->pid = p->pid;
++		__entry->path = d->path;
++		__entry->src_cpu = d->src_cpu;
++		__entry->dst_cpu = d->dst_cpu;
++		__entry->src_load = d->src_load;
++		__entry->dst_load = d->dst_load;
++		__entry->pressure = d->pressure;
++		__entry->imbalance = d->imbalance;
++		__entry->cache_cost = d->cache_cost;
++		__entry->fixed_cost = d->fixed_cost;
++		__entry->total_cost = d->total_cost;
++		__entry->block = d->block;
++		__entry->memoized = d->memoized;
++		__entry->enforced = d->enforced;
++		__entry->streak = d->streak;
++		__entry->reuse_left = d->reuse_left;
++		__entry->context = d->context;
++		__entry->benefit = d->benefit;
++		__entry->private_cost = d->private_cost;
++		__entry->coherence_cost = d->coherence_cost;
++		__entry->l1_replacements = d->l1_replacements;
++		__entry->l2_demand_hits = d->l2_demand_hits;
++	),
++
++	TP_printk("pid=%d path=%u src_cpu=%d dst_cpu=%d src_load=%llu dst_load=%llu pressure=%llu imbalance=%lld cache_cost=%llu fixed_cost=%llu total_cost=%llu block=%u memoized=%u enforced=%u streak=%u reuse_left=%u context=%u benefit=%llu private_cost=%llu coherence_cost=%llu l1_replacements=%llu l2_demand_hits=%llu",
++		  __entry->pid, __entry->path, __entry->src_cpu,
++		  __entry->dst_cpu, __entry->src_load, __entry->dst_load,
++		  __entry->pressure, __entry->imbalance, __entry->cache_cost,
++		  __entry->fixed_cost, __entry->total_cost, __entry->block,
++		  __entry->memoized, __entry->enforced, __entry->streak,
++		  __entry->reuse_left, __entry->context, __entry->benefit,
++		  __entry->private_cost, __entry->coherence_cost,
++		  __entry->l1_replacements, __entry->l2_demand_hits)
++);
++#endif
++
++#ifdef CONFIG_NUMA_BALANCING
++
+ #define NUMAB_SKIP_REASON					\
+ 	EM( NUMAB_SKIP_UNSUITABLE,		"unsuitable" )	\
+ 	EM( NUMAB_SKIP_SHARED_RO,		"shared_ro" )	\
+diff --git a/init/Kconfig b/init/Kconfig
+index 0f9f2139f8bcacdf4a40ed3784d9eb11134c281c..c1d50212f31fefb6cf208fba9ef8bfd0d3d74526 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -232,6 +232,19 @@ config SCHED_TMAS
+ 	  recent per-task cache-pressure sample.  This option also exports the
+ 	  gate to sched_ext as scx_bpf_tmas_admit().
+ 
++config SCHED_TMAS_PMU_SKYLAKEX
++	bool "Haswell-X/Skylake-X private-cache sampler for TMAS"
++	depends on SCHED_TMAS && X86_64 && PERF_EVENTS
++	default n
++	help
++	  Attribute CPU-wide L1D.REPLACEMENT and L2_RQSTS.DEMAND_DATA_RD_HIT
++	  deltas to the task being switched out and convert the bounded deltas
++	  to a per-task private-cache reconstruction-cost estimate.  The raw
++	  encodings are valid for Intel family 6 models 63 and 85. Initialization
++	  selects the model-specific private-L2 capacity bound and refuses to
++	  enable the sampler on any other model. The configuration symbol retains
++	  its original name for compatibility with existing TMAS configurations.
++
+ config BROKEN
+ 	bool
+ 	help
+diff --git a/kernel/sched/Makefile b/kernel/sched/Makefile
+index b1f1a367034ff6a54ef75f253eae17541e7a3496..e00ea178d135f68ce78ba4a0f58449c5b19a8884 100644
+--- a/kernel/sched/Makefile
++++ b/kernel/sched/Makefile
+@@ -38,5 +38,6 @@ endif
+ #
+ obj-y += core.o
+ obj-y += fair.o
++obj-$(CONFIG_SCHED_TMAS_PMU_SKYLAKEX) += tmas_pmu_skylakex.o
+ obj-y += build_policy.o
+ obj-y += build_utility.o
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index ed644bf50a4015ac87cfe605b4b88c0a2f74b298..83b3b890e0bddde9d28c4fb23eb4c18c1429c560 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4599,6 +4599,8 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+ #ifdef CONFIG_SCHED_TMAS
+ 	p->tmas_private_cost_ns		= 0;
+ 	p->tmas_coherence_cost_ns	= 0;
++	p->tmas_l1_replacements		= 0;
++	p->tmas_l2_demand_hits		= 0;
+ 	p->tmas_dm_context		= 0;
+ 	p->tmas_dm_last		= 0;
+ 	p->tmas_dm_streak		= 0;
+@@ -5323,6 +5325,7 @@ prepare_task_switch(struct rq *rq, struct task_struct *prev,
+ 		    struct task_struct *next)
+ 	__must_hold(__rq_lockp(rq))
+ {
++	tmas_pmu_account_task(prev);
+ 	kcov_prepare_switch(prev);
+ 	sched_info_switch(rq, prev, next);
+ 	perf_event_task_sched_out(prev, next);
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 8bad74b121ee8db736120e8528ec2e1959292fb7..132bde472b852535058b8cb149cb06f0e94ac631 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -89,40 +89,46 @@ __read_mostly unsigned int sysctl_sched_migration_cost	= 500000UL;
+ #ifdef CONFIG_SCHED_TMAS
+ unsigned int sysctl_sched_tmas_enabled = 1;
+ unsigned int sysctl_sched_tmas_enforce = 1;
+-unsigned int sysctl_sched_tmas_private_weight_permille = 300;
++unsigned int sysctl_sched_tmas_private_weight_permille = 1000;
+ unsigned int sysctl_sched_tmas_coherence_weight_permille = 0;
+ unsigned int sysctl_sched_tmas_fixed_cost_ns = 5000;
+-unsigned int sysctl_sched_tmas_benefit_per_task_ns = 500000;
++/* Zero selects the task's current EEVDF request (slice) as the queue unit. */
++unsigned int sysctl_sched_tmas_benefit_per_task_ns;
+ unsigned int sysctl_sched_tmas_margin_ns = 0;
+ unsigned int sysctl_sched_tmas_same_llc_zero = 1;
+ unsigned int sysctl_sched_tmas_policy = 0; /* 0=supported, 1=legacy SCAM */
+ unsigned int sysctl_sched_tmas_dm_streak = 5;
+ unsigned int sysctl_sched_tmas_dm_reuse = 5;
+ 
++static u32 tmas_decision_context(int src_cpu, int dst_cpu, u8 path,
++				 s64 imbalance, u64 total_cost)
++{
++	u64 magnitude = imbalance < 0 ? -(u64)imbalance : (u64)imbalance;
++	u32 imbalance_bucket = min_t(unsigned int, fls64(magnitude), 31);
++	u32 cost_bucket = min_t(unsigned int, fls64(total_cost), 31);
++	u32 context;
++
++	context = ((u32)src_cpu << 16) ^ ((u32)dst_cpu << 5) ^ path;
++	context ^= imbalance_bucket << 1;
++	context ^= cost_bucket << 10;
++	context ^= (u32)cpus_share_cache(src_cpu, dst_cpu) << 30;
++	context ^= READ_ONCE(sysctl_sched_tmas_policy) << 31;
++	return context;
++}
++
+ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ {
+-	u64 benefit, fixed_cost, private_cost, coherence_cost, total_cost;
+-	u64 src_load, dst_load, slice_ns, legacy_cost_load;
+-	s64 legacy_imbalance;
++	u64 benefit, benefit_unit, fixed_cost, private_cost, coherence_cost;
++	u64 total_cost, src_load, dst_load, slice_ns, legacy_cost_load;
++	s64 imbalance;
+ 	u32 context;
+-	bool admit;
++	bool admit, memoized = false;
+ 
+ 	if (!READ_ONCE(sysctl_sched_tmas_enabled) || src_cpu == dst_cpu)
+ 		return true;
+ 	if (src_cpu < 0 || dst_cpu < 0 || src_cpu >= nr_cpu_ids || dst_cpu >= nr_cpu_ids)
+ 		return true;
+ 
+-	context = ((u32)src_cpu << 16) ^ ((u32)dst_cpu << 4) ^ path;
+-	if (p->tmas_dm_context == context && p->tmas_dm_reuse_left) {
+-		p->tmas_dm_reuse_left--;
+-		return !READ_ONCE(sysctl_sched_tmas_enforce) || p->tmas_dm_cached;
+-	}
+-
+-	/* Online scheduler-side benefit proxy; no post-outcome information. */
+-	benefit = max_t(int, 0, READ_ONCE(cpu_rq(src_cpu)->nr_running) -
+-				       READ_ONCE(cpu_rq(dst_cpu)->nr_running));
+-	benefit *= READ_ONCE(sysctl_sched_tmas_benefit_per_task_ns);
+-
+ 	fixed_cost = READ_ONCE(sysctl_sched_tmas_fixed_cost_ns);
+ 	private_cost = READ_ONCE(p->tmas_private_cost_ns);
+ 	private_cost = div64_u64(private_cost *
+@@ -140,6 +146,21 @@ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ 
+ 	total_cost = fixed_cost + private_cost + coherence_cost +
+ 		READ_ONCE(sysctl_sched_tmas_margin_ns);
++
++	/*
++	 * Estimate queueing benefit in nanoseconds.  A zero override uses the
++	 * target task's current EEVDF request instead of an unrelated fixed
++	 * 500-us constant.  The override remains available for calibration.
++	 */
++	benefit_unit = READ_ONCE(sysctl_sched_tmas_benefit_per_task_ns);
++	if (!benefit_unit)
++		benefit_unit = p->se.slice ? p->se.slice :
++			normalized_sysctl_sched_base_slice;
++	src_load = READ_ONCE(cpu_rq(src_cpu)->nr_running);
++	dst_load = READ_ONCE(cpu_rq(dst_cpu)->nr_running);
++	imbalance = (s64)src_load - (s64)dst_load;
++	benefit = imbalance > 0 ? (u64)imbalance * benefit_unit : 0;
++
+ 	if (READ_ONCE(sysctl_sched_tmas_policy) == 1) {
+ 		/*
+ 		 * Legacy SCAM: compare CFS load imbalance with migration and
+@@ -148,16 +169,26 @@ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ 		 */
+ 		src_load = READ_ONCE(cpu_rq(src_cpu)->cfs.avg.load_avg);
+ 		dst_load = READ_ONCE(cpu_rq(dst_cpu)->cfs.avg.load_avg);
+-		legacy_imbalance = (s64)src_load - (s64)dst_load;
++		imbalance = (s64)src_load - (s64)dst_load;
+ 		slice_ns = p->se.slice ? p->se.slice :
+ 			normalized_sysctl_sched_base_slice;
+ 		legacy_cost_load = div64_u64((fixed_cost +
+ 			READ_ONCE(p->tmas_coherence_cost_ns)) * 1024, slice_ns);
+-		admit = legacy_imbalance > (s64)legacy_cost_load;
+-	} else {
+-		admit = benefit > total_cost;
++		admit = imbalance > (s64)legacy_cost_load;
++	}
++
++	context = tmas_decision_context(src_cpu, dst_cpu, path, imbalance,
++					total_cost);
++	if (p->tmas_dm_context == context && p->tmas_dm_reuse_left) {
++		p->tmas_dm_reuse_left--;
++		admit = p->tmas_dm_cached;
++		memoized = true;
++		goto trace;
+ 	}
+ 
++	if (READ_ONCE(sysctl_sched_tmas_policy) != 1)
++		admit = benefit > total_cost;
++
+ 	if (p->tmas_dm_context == context && p->tmas_dm_last == admit)
+ 		p->tmas_dm_streak = min_t(u8, p->tmas_dm_streak + 1, U8_MAX);
+ 	else
+@@ -170,6 +201,35 @@ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ 			READ_ONCE(sysctl_sched_tmas_dm_reuse), U8_MAX);
+ 		p->tmas_dm_streak = 0;
+ 	}
++
++trace: {
++	struct tmas_decision_trace decision_trace = {
++		.src_load = src_load,
++		.dst_load = dst_load,
++		.pressure = READ_ONCE(p->tmas_l1_replacements) +
++			READ_ONCE(p->tmas_l2_demand_hits),
++		.imbalance = imbalance,
++		.cache_cost = private_cost + coherence_cost,
++		.fixed_cost = fixed_cost,
++		.total_cost = total_cost,
++		.benefit = benefit,
++		.private_cost = private_cost,
++		.coherence_cost = coherence_cost,
++		.l1_replacements = READ_ONCE(p->tmas_l1_replacements),
++		.l2_demand_hits = READ_ONCE(p->tmas_l2_demand_hits),
++		.context = context,
++		.src_cpu = src_cpu,
++		.dst_cpu = dst_cpu,
++		.path = path,
++		.block = !admit,
++		.memoized = memoized,
++		.enforced = READ_ONCE(sysctl_sched_tmas_enforce),
++		.streak = p->tmas_dm_streak,
++		.reuse_left = p->tmas_dm_reuse_left,
++	};
++
++	trace_sched_tmas_decision(p, &decision_trace);
++}
+ 	return !READ_ONCE(sysctl_sched_tmas_enforce) || admit;
+ }
+ #endif
+@@ -240,7 +300,23 @@ static const struct ctl_table sched_fair_sysctls[] = {
+ 	TMAS_SYSCTL("sched_tmas_policy", sysctl_sched_tmas_policy),
+ 	TMAS_SYSCTL("sched_tmas_dm_streak", sysctl_sched_tmas_dm_streak),
+ 	TMAS_SYSCTL("sched_tmas_dm_reuse", sysctl_sched_tmas_dm_reuse),
++#ifdef CONFIG_SCHED_TMAS_PMU_SKYLAKEX
++	TMAS_SYSCTL("sched_tmas_l1_lines_max", sysctl_sched_tmas_l1_lines_max),
++	TMAS_SYSCTL("sched_tmas_l2_lines_max", sysctl_sched_tmas_l2_lines_max),
++	TMAS_SYSCTL("sched_tmas_l1_refill_cost_ns", sysctl_sched_tmas_l1_refill_cost_ns),
++	TMAS_SYSCTL("sched_tmas_l2_refill_cost_ns", sysctl_sched_tmas_l2_refill_cost_ns),
++	TMAS_SYSCTL("sched_tmas_cost_ewma_shift", sysctl_sched_tmas_cost_ewma_shift),
++#endif
+ #undef TMAS_SYSCTL
++#ifdef CONFIG_SCHED_TMAS_PMU_SKYLAKEX
++	{
++		.procname = "sched_tmas_pmu_ready_cpus",
++		.data = &sysctl_sched_tmas_pmu_ready_cpus,
++		.maxlen = sizeof(unsigned int),
++		.mode = 0444,
++		.proc_handler = proc_douintvec,
++	},
++#endif
+ #endif
+ #ifdef CONFIG_CFS_BANDWIDTH
+ 	{
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 307f427c12d49ea88abe1f368c96fa88a3ca31e0..9e1e5104fa03bfefb8dc6543f1409b72bee5a996 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3169,12 +3169,24 @@ extern unsigned int sysctl_sched_tmas_policy;
+ extern unsigned int sysctl_sched_tmas_dm_streak;
+ extern unsigned int sysctl_sched_tmas_dm_reuse;
+ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path);
++#ifdef CONFIG_SCHED_TMAS_PMU_SKYLAKEX
++void tmas_pmu_account_task(struct task_struct *p);
++extern unsigned int sysctl_sched_tmas_pmu_ready_cpus;
++extern unsigned int sysctl_sched_tmas_l1_lines_max;
++extern unsigned int sysctl_sched_tmas_l2_lines_max;
++extern unsigned int sysctl_sched_tmas_l1_refill_cost_ns;
++extern unsigned int sysctl_sched_tmas_l2_refill_cost_ns;
++extern unsigned int sysctl_sched_tmas_cost_ewma_shift;
++#else
++static inline void tmas_pmu_account_task(struct task_struct *p) { }
++#endif
+ #else
+ static inline bool tmas_admit(struct task_struct *p, int src_cpu,
+ 			      int dst_cpu, u8 path)
+ {
+ 	return true;
+ }
++static inline void tmas_pmu_account_task(struct task_struct *p) { }
+ #endif
+ 
+ extern unsigned int sysctl_sched_base_slice;
+diff --git a/kernel/sched/tmas_pmu_skylakex.c b/kernel/sched/tmas_pmu_skylakex.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..7beee085cf388ef00669551ef599398e4a1a77e0
+--- /dev/null
++++ b/kernel/sched/tmas_pmu_skylakex.c
+@@ -0,0 +1,244 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Per-task private-cache activity sampler for Intel Haswell-X and Skylake-X.
++ *
++ * Two pinned CPU-wide perf events are sampled immediately before each task is
++ * switched out.  Because kernel, hypervisor, and idle execution are excluded,
++ * the delta is attributable to the outgoing userspace task.  Counts are
++ * bounded by the private-cache capacities before they are converted to a
++ * reconstruction-cost estimate; this prevents a long-running, repeatedly
++ * cycling workload from claiming a working set larger than the cache itself.
++ *
++ * Raw encodings (Intel family 6, models 63 and 85):
++ *   0x0151  L1D.REPLACEMENT
++ *   0xc124  L2_RQSTS.DEMAND_DATA_RD_HIT
++ */
++#include "sched.h"
++
++#include <linux/cpuhotplug.h>
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/percpu.h>
++#include <linux/perf_event.h>
++
++#include <asm/processor.h>
++
++#define TMAS_INTEL_L1_REPLACEMENT	0x0151ULL
++#define TMAS_INTEL_L2_DEMAND_HIT		0xc124ULL
++#define TMAS_INTEL_FAMILY		6
++#define TMAS_INTEL_MODEL_HASWELL_X	63
++#define TMAS_INTEL_MODEL_SKYLAKE_X	85
++#define TMAS_HASWELL_X_L2_LINES		4096
++#define TMAS_SKYLAKE_X_L2_LINES		16384
++
++/* Both profiles have a 32-KiB L1D; tmas_pmu_init() selects the L2 bound. */
++unsigned int sysctl_sched_tmas_pmu_ready_cpus;
++unsigned int sysctl_sched_tmas_l1_lines_max = 512;
++unsigned int sysctl_sched_tmas_l2_lines_max;
++
++/* Incremental refill penalties; calibrate and freeze for the test machine. */
++unsigned int sysctl_sched_tmas_l1_refill_cost_ns = 8;
++unsigned int sysctl_sched_tmas_l2_refill_cost_ns = 30;
++unsigned int sysctl_sched_tmas_cost_ewma_shift = 3;
++
++struct tmas_pmu_cpu {
++	struct perf_event *l1_replacement;
++	struct perf_event *l2_demand_hit;
++	u64 l1_value;
++	u64 l2_value;
++	u64 l1_enabled;
++	u64 l2_enabled;
++	u64 l1_running;
++	u64 l2_running;
++	bool primed;
++};
++
++static DEFINE_PER_CPU(struct tmas_pmu_cpu, tmas_pmu_cpus);
++static const char *tmas_pmu_profile;
++
++static struct perf_event *tmas_pmu_create(int cpu, u64 config)
++{
++	struct perf_event_attr attr = {
++		.type = PERF_TYPE_RAW,
++		.size = sizeof(attr),
++		.config = config,
++		.disabled = 1,
++		.pinned = 1,
++		.exclude_kernel = 1,
++		.exclude_hv = 1,
++		.exclude_idle = 1,
++	};
++
++	return perf_event_create_kernel_counter(&attr, cpu, NULL, NULL, NULL);
++}
++
++static int tmas_pmu_cpu_online(unsigned int cpu)
++{
++	struct tmas_pmu_cpu *pcpu = per_cpu_ptr(&tmas_pmu_cpus, cpu);
++
++	pcpu->l1_replacement = tmas_pmu_create(cpu,
++					       TMAS_INTEL_L1_REPLACEMENT);
++	if (IS_ERR(pcpu->l1_replacement)) {
++		int error = PTR_ERR(pcpu->l1_replacement);
++
++		pcpu->l1_replacement = NULL;
++		pr_err("TMAS: CPU%u cannot reserve L1D.REPLACEMENT: %d\n",
++		       cpu, error);
++		return error;
++	}
++
++	pcpu->l2_demand_hit = tmas_pmu_create(cpu, TMAS_INTEL_L2_DEMAND_HIT);
++	if (IS_ERR(pcpu->l2_demand_hit)) {
++		int error = PTR_ERR(pcpu->l2_demand_hit);
++
++		pcpu->l2_demand_hit = NULL;
++		perf_event_release_kernel(pcpu->l1_replacement);
++		pcpu->l1_replacement = NULL;
++		pr_err("TMAS: CPU%u cannot reserve L2 demand-hit event: %d\n",
++		       cpu, error);
++		return error;
++	}
++
++	pcpu->primed = false;
++	perf_event_enable(pcpu->l1_replacement);
++	perf_event_enable(pcpu->l2_demand_hit);
++	WRITE_ONCE(sysctl_sched_tmas_pmu_ready_cpus,
++		   READ_ONCE(sysctl_sched_tmas_pmu_ready_cpus) + 1);
++	return 0;
++}
++
++static int tmas_pmu_cpu_offline(unsigned int cpu)
++{
++	struct tmas_pmu_cpu *pcpu = per_cpu_ptr(&tmas_pmu_cpus, cpu);
++
++	if (pcpu->l2_demand_hit) {
++		perf_event_disable(pcpu->l2_demand_hit);
++		perf_event_release_kernel(pcpu->l2_demand_hit);
++		pcpu->l2_demand_hit = NULL;
++	}
++	if (pcpu->l1_replacement) {
++		perf_event_disable(pcpu->l1_replacement);
++		perf_event_release_kernel(pcpu->l1_replacement);
++		pcpu->l1_replacement = NULL;
++	}
++	pcpu->primed = false;
++	if (READ_ONCE(sysctl_sched_tmas_pmu_ready_cpus))
++		WRITE_ONCE(sysctl_sched_tmas_pmu_ready_cpus,
++			   READ_ONCE(sysctl_sched_tmas_pmu_ready_cpus) - 1);
++	return 0;
++}
++
++static bool tmas_pmu_was_running(u64 enabled, u64 running)
++{
++	if (!enabled)
++		return false;
++	/* Reject multiplexed or unavailable samples rather than undercounting. */
++	return running >= div64_u64(enabled * 99, 100);
++}
++
++void tmas_pmu_account_task(struct task_struct *p)
++{
++	struct tmas_pmu_cpu *pcpu = this_cpu_ptr(&tmas_pmu_cpus);
++	u64 l1, l2, l1_enabled, l2_enabled, l1_running, l2_running;
++	u64 d_l1, d_l2, d_l1_enabled, d_l2_enabled;
++	u64 d_l1_running, d_l2_running, sample_cost, old_cost;
++	unsigned int shift;
++
++	if (unlikely(!pcpu->l1_replacement || !pcpu->l2_demand_hit))
++		return;
++	if (perf_event_read_local(pcpu->l1_replacement, &l1,
++				  &l1_enabled, &l1_running) ||
++	    perf_event_read_local(pcpu->l2_demand_hit, &l2,
++				  &l2_enabled, &l2_running)) {
++		pcpu->primed = false;
++		return;
++	}
++
++	if (!pcpu->primed) {
++		pcpu->primed = true;
++		goto save_snapshot;
++	}
++
++	d_l1 = l1 - pcpu->l1_value;
++	d_l2 = l2 - pcpu->l2_value;
++	d_l1_enabled = l1_enabled - pcpu->l1_enabled;
++	d_l2_enabled = l2_enabled - pcpu->l2_enabled;
++	d_l1_running = l1_running - pcpu->l1_running;
++	d_l2_running = l2_running - pcpu->l2_running;
++
++	if (!tmas_pmu_was_running(d_l1_enabled, d_l1_running) ||
++	    !tmas_pmu_was_running(d_l2_enabled, d_l2_running))
++		goto save_snapshot;
++
++	/* Kernel and idle execution were excluded, so do not charge kernel tasks. */
++	if (p->flags & PF_KTHREAD)
++		goto save_snapshot;
++
++	d_l1 = min_t(u64, d_l1,
++		       READ_ONCE(sysctl_sched_tmas_l1_lines_max));
++	d_l2 = min_t(u64, d_l2,
++		       READ_ONCE(sysctl_sched_tmas_l2_lines_max));
++	sample_cost = d_l1 * READ_ONCE(sysctl_sched_tmas_l1_refill_cost_ns) +
++		d_l2 * READ_ONCE(sysctl_sched_tmas_l2_refill_cost_ns);
++
++	WRITE_ONCE(p->tmas_l1_replacements, d_l1);
++	WRITE_ONCE(p->tmas_l2_demand_hits, d_l2);
++	old_cost = READ_ONCE(p->tmas_private_cost_ns);
++	shift = min_t(unsigned int,
++		      READ_ONCE(sysctl_sched_tmas_cost_ewma_shift), 20);
++	if (!old_cost || !shift)
++		WRITE_ONCE(p->tmas_private_cost_ns, sample_cost);
++	else
++		WRITE_ONCE(p->tmas_private_cost_ns,
++			   old_cost - (old_cost >> shift) +
++			   (sample_cost >> shift));
++
++save_snapshot:
++	pcpu->l1_value = l1;
++	pcpu->l2_value = l2;
++	pcpu->l1_enabled = l1_enabled;
++	pcpu->l2_enabled = l2_enabled;
++	pcpu->l1_running = l1_running;
++	pcpu->l2_running = l2_running;
++}
++
++static int __init tmas_pmu_init(void)
++{
++	int state;
++
++	if (boot_cpu_data.x86_vendor != X86_VENDOR_INTEL ||
++	    boot_cpu_data.x86 != TMAS_INTEL_FAMILY) {
++		pr_err("TMAS: private-cache PMU backend unsupported on vendor=%u family=%u model=%u\n",
++		       boot_cpu_data.x86_vendor, boot_cpu_data.x86,
++		       boot_cpu_data.x86_model);
++		return -ENODEV;
++	}
++
++	switch (boot_cpu_data.x86_model) {
++	case TMAS_INTEL_MODEL_HASWELL_X:
++		tmas_pmu_profile = "Haswell-X";
++		sysctl_sched_tmas_l2_lines_max = TMAS_HASWELL_X_L2_LINES;
++		pr_warn("TMAS: Haswell-X L2_RQSTS event is subject to HSD78/HSM80; validate next-page-prefetcher bias\n");
++		break;
++	case TMAS_INTEL_MODEL_SKYLAKE_X:
++		tmas_pmu_profile = "Skylake-X";
++		sysctl_sched_tmas_l2_lines_max = TMAS_SKYLAKE_X_L2_LINES;
++		break;
++	default:
++		pr_err("TMAS: private-cache PMU backend unsupported on Intel family=%u model=%u\n",
++		       boot_cpu_data.x86, boot_cpu_data.x86_model);
++		return -ENODEV;
++	}
++
++	state = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
++				  "sched/tmas_pmu:online",
++				  tmas_pmu_cpu_online,
++				  tmas_pmu_cpu_offline);
++	if (state < 0)
++		pr_err("TMAS: cannot register PMU CPU-hotplug state: %d\n", state);
++	else
++		pr_info("TMAS: %s private-cache PMU backend enabled (L2 bound=%u lines)\n",
++			tmas_pmu_profile, sysctl_sched_tmas_l2_lines_max);
++	return state < 0 ? state : 0;
++}
++late_initcall(tmas_pmu_init);
+--
+2.43.0
+

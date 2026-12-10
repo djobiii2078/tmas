@@ -1,0 +1,184 @@
+From 32d6da8ca8239df43aef6b8ebd4dd744a6a103c0 Mon Sep 17 00:00:00 2001
+From: TMAS Authors <tmas@example.com>
+Date: Mon, 7 Dec 2026 12:00:00 +0100
+Subject: [PATCH] sched/tmas: compare cost with waiting-time reduction
+
+Replace the runnable-count times request-size proxy with a weight-aware
+estimate of queued service time on the source and destination runqueues.
+Trace both estimates so the online model can be validated directly.
+
+For same-LLC load balancing, make TMAS the cache-migration admission policy
+after Linux has checked affinity and running-task constraints. The previous
+hook could veto a move, but task_hot() could still veto a move that TMAS had
+admitted, making it impossible to recover a beneficial missed opportunity.
+Cross-LLC balancing retains Linux's NUMA and LLC-locality checks.
+
+Apply after 0009-tmas-broadwell-x-private-read-7.3.6.patch. Patch 0008 is
+independent and may be applied immediately before or after this patch.
+---
+ include/linux/sched.h        |  2 ++
+ include/trace/events/sched.h |  9 +++++++--
+ kernel/sched/fair.c          | 49 +++++++++++++++++++++++++++++++++++++++++++------
+ 3 files changed, 52 insertions(+), 8 deletions(-)
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -849,6 +849,8 @@ struct tmas_decision_trace {
+ 	u64	fixed_cost;
+ 	u64	total_cost;
+ 	u64	benefit;
++	u64	src_wait_ns;
++	u64	dst_wait_ns;
+ 	u64	private_cost;
+ 	u64	coherence_cost;
+ 	u64	l1_replacements;
+diff --git a/include/trace/events/sched.h b/include/trace/events/sched.h
+--- a/include/trace/events/sched.h
++++ b/include/trace/events/sched.h
+@@ -756,5 +756,7 @@ TRACE_EVENT(sched_tmas_decision,
+ 		__field(u32, context)
+ 		__field(u64, benefit)
++		__field(u64, src_wait_ns)
++		__field(u64, dst_wait_ns)
+ 		__field(u64, private_cost)
+ 		__field(u64, coherence_cost)
+ 		__field(u64, l1_replacements)
+@@ -783,5 +785,7 @@ TRACE_EVENT(sched_tmas_decision,
+ 		__entry->context = d->context;
+ 		__entry->benefit = d->benefit;
++		__entry->src_wait_ns = d->src_wait_ns;
++		__entry->dst_wait_ns = d->dst_wait_ns;
+ 		__entry->private_cost = d->private_cost;
+ 		__entry->coherence_cost = d->coherence_cost;
+ 		__entry->l1_replacements = d->l1_replacements;
+@@ -790,6 +794,6 @@ TRACE_EVENT(sched_tmas_decision,
+ 	),
+ 
+-	TP_printk("pid=%d path=%u src_cpu=%d dst_cpu=%d src_load=%llu dst_load=%llu pressure=%llu imbalance=%lld cache_cost=%llu fixed_cost=%llu total_cost=%llu block=%u memoized=%u enforced=%u streak=%u reuse_left=%u context=%u benefit=%llu private_cost=%llu coherence_cost=%llu l1_replacements=%llu l2_demand_hits=%llu",
++	TP_printk("pid=%d path=%u src_cpu=%d dst_cpu=%d src_load=%llu dst_load=%llu pressure=%llu imbalance=%lld cache_cost=%llu fixed_cost=%llu total_cost=%llu block=%u memoized=%u enforced=%u streak=%u reuse_left=%u context=%u benefit=%llu src_wait_ns=%llu dst_wait_ns=%llu private_cost=%llu coherence_cost=%llu l1_replacements=%llu l2_demand_hits=%llu",
+ 		  __entry->pid, __entry->path, __entry->src_cpu,
+ 		  __entry->dst_cpu, __entry->src_load, __entry->dst_load,
+ 		  __entry->pressure, __entry->imbalance, __entry->cache_cost,
+@@ -798,6 +802,7 @@ TRACE_EVENT(sched_tmas_decision,
+ 		  __entry->memoized, __entry->enforced, __entry->streak,
+ 		  __entry->reuse_left, __entry->context, __entry->benefit,
+-		  __entry->private_cost, __entry->coherence_cost,
++		  __entry->src_wait_ns, __entry->dst_wait_ns,
++		  __entry->private_cost, __entry->coherence_cost,
+ 		  __entry->l1_replacements, __entry->l2_demand_hits)
+ );
+ #endif
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -96,13 +96,15 @@ unsigned int sysctl_sched_tmas_dm_reuse = 5;
+ 
+ static u32 tmas_decision_context(int src_cpu, int dst_cpu, u8 path,
+-				 s64 imbalance, u64 total_cost)
++				 s64 imbalance, u64 benefit, u64 total_cost)
+ {
+ 	u64 magnitude = imbalance < 0 ? -(u64)imbalance : (u64)imbalance;
+ 	u32 imbalance_bucket = min_t(unsigned int, fls64(magnitude), 31);
++	u32 benefit_bucket = min_t(unsigned int, fls64(benefit), 31);
+ 	u32 cost_bucket = min_t(unsigned int, fls64(total_cost), 31);
+ 	u32 context;
+ 
+ 	context = ((u32)src_cpu << 16) ^ ((u32)dst_cpu << 5) ^ path;
+ 	context ^= imbalance_bucket << 1;
++	context ^= benefit_bucket << 6;
+ 	context ^= cost_bucket << 10;
+ 	context ^= (u32)cpus_share_cache(src_cpu, dst_cpu) << 30;
+@@ -112,10 +112,32 @@ static u32 tmas_decision_context(int src_cpu, int dst_cpu, u8 path,
+ 	return context;
+ }
+ 
++/*
++ * Approximate how much service must be delivered to other runnable entities
++ * before @p receives one request's worth of CPU. Runnable weight makes this
++ * sensitive to nice levels without walking the EEVDF tree in a hot path.
++ * The rq values are deliberately sampled locklessly: admission is advisory,
++ * and the scheduler revalidates hard migration constraints after this gate.
++ */
++static u64 tmas_wait_ns(struct task_struct *p, int cpu, bool source,
++			 u64 request_ns)
++{
++	struct rq *rq = cpu_rq(cpu);
++	u64 queue_weight = READ_ONCE(rq->cfs.load.weight);
++	u64 task_weight = max_t(u64, READ_ONCE(p->se.load.weight), 1);
++
++	if (source && task_cpu(p) == cpu && task_on_rq_queued(p))
++		queue_weight = queue_weight > task_weight ?
++			queue_weight - task_weight : 0;
++
++	return mul_u64_u64_div_u64(request_ns, queue_weight, task_weight);
++}
++
+ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ {
+ 	u64 benefit, benefit_unit, fixed_cost, private_cost, coherence_cost;
+ 	u64 total_cost, src_load, dst_load, slice_ns, legacy_cost_load;
++	u64 src_wait_ns, dst_wait_ns;
+ 	s64 imbalance;
+ 	u32 context;
+ 	bool admit, memoized = false;
+@@ -148,18 +170,19 @@ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ 		READ_ONCE(sysctl_sched_tmas_margin_ns);
+ 
+ 	/*
+-	 * Estimate queueing benefit in nanoseconds.  A zero override uses the
+-	 * target task's current EEVDF request instead of an unrelated fixed
+-	 * 500-us constant.  The override remains available for calibration.
++	 * Estimate reduction in queued service time. A zero override uses the
++	 * target's current EEVDF request as the service horizon.
+ 	 */
+ 	benefit_unit = READ_ONCE(sysctl_sched_tmas_benefit_per_task_ns);
+ 	if (!benefit_unit)
+ 		benefit_unit = p->se.slice ? p->se.slice :
+ 			normalized_sysctl_sched_base_slice;
+ 	src_load = READ_ONCE(cpu_rq(src_cpu)->nr_running);
+ 	dst_load = READ_ONCE(cpu_rq(dst_cpu)->nr_running);
+ 	imbalance = (s64)src_load - (s64)dst_load;
+-	benefit = imbalance > 0 ? (u64)imbalance * benefit_unit : 0;
++	src_wait_ns = tmas_wait_ns(p, src_cpu, true, benefit_unit);
++	dst_wait_ns = tmas_wait_ns(p, dst_cpu, false, benefit_unit);
++	benefit = src_wait_ns > dst_wait_ns ? src_wait_ns - dst_wait_ns : 0;
+ 
+ 	if (READ_ONCE(sysctl_sched_tmas_policy) == 1) {
+ 		/*
+@@ -177,6 +200,6 @@ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ 	}
+ 
+-	context = tmas_decision_context(src_cpu, dst_cpu, path, imbalance,
++	context = tmas_decision_context(src_cpu, dst_cpu, path, imbalance, benefit,
+ 					total_cost);
+ 	if (p->tmas_dm_context == context && p->tmas_dm_reuse_left) {
+ 		p->tmas_dm_reuse_left--;
+@@ -213,6 +237,8 @@ trace: {
+ 		.fixed_cost = fixed_cost,
+ 		.total_cost = total_cost,
+ 		.benefit = benefit,
++		.src_wait_ns = src_wait_ns,
++		.dst_wait_ns = dst_wait_ns,
+ 		.private_cost = private_cost,
+ 		.coherence_cost = coherence_cost,
+ 		.l1_replacements = READ_ONCE(p->tmas_l1_replacements),
+@@ -11283,6 +11309,16 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
+ 	}
+ 
+ #ifdef CONFIG_SCHED_TMAS
++	/* Within one LLC, TMAS replaces the generic recency/hotness veto. Hard
++	 * eligibility checks have already succeeded above. This makes both
++	 * outcomes meaningful: harmful moves can be blocked and beneficial
++	 * moves can be recovered. */
++	if (READ_ONCE(sysctl_sched_tmas_enabled) &&
++	    READ_ONCE(sysctl_sched_tmas_enforce) &&
++	    cpus_share_cache(env->src_cpu, env->dst_cpu))
++		return tmas_admit(p, env->src_cpu, env->dst_cpu, 1);
++
++	/* Keep Linux's NUMA and LLC-locality policy for cross-LLC moves. */
+ 	if (!tmas_admit(p, env->src_cpu, env->dst_cpu, 1))
+ 		return 0;
+ #endif
+-- 
+2.43.0

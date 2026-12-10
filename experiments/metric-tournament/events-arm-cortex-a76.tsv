@@ -1,0 +1,7 @@
+# Raspberry Pi 5 Cortex-A76 encodings used by the Arm campaign. Verify against
+# `perf list` and the exact PMU documentation before collection.
+primary	l1d_cache_inval	0x0048
+primary	l1d_cache_refill_inner	0x0044
+primary	l1d_cache_refill_outer	0x0045
+alternative	l1d_cache_refill	0x0003
+alternative	l1d_cache	0x0004

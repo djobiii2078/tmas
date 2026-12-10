@@ -1,0 +1,19 @@
+# Intel Skylake-SP / Skylake-X (family 6, model 85).
+# cpu_models=85
+# pass                 name                    perf raw config
+#
+# Each pass contains at most three programmable events so that cycles and
+# instructions can use fixed counters and the raw events remain grouped.
+# The first pass preserves the original tournament.  The second directly
+# tests the TMAS read-private/write-private/coherence decomposition.  The
+# third diagnoses misses and dirty-line turnover without combining counters
+# measured in different windows.
+legacy_candidate	l1_replacement	0x0151
+legacy_candidate	l2_demand_hit	0xc124
+legacy_candidate	xsnp_hitm	0x04d2
+tmas_rw	read_private_l2_hit	0xc124
+tmas_rw	write_private_rfo	0xe224
+tmas_rw	coherence_hitm	0x04d2
+tmas_depth	read_private_l2_miss	0x2124
+tmas_depth	write_private_rfo_miss	0x2224
+tmas_depth	dirty_l2_writeback	0x40f0

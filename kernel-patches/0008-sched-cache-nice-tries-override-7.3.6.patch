@@ -1,0 +1,113 @@
+From b8280f89939b6a70eda278e28512112d74723275 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] sched/fair: add research cache_nice_tries override
+
+Linux initializes cache_nice_tries independently for each scheduling domain
+and does not expose a runtime control.  Add a research-only global override so
+the scheduler heuristic can be evaluated without rebuilding the kernel for
+each value.
+
+The sysctl accepts -1 through 32:
+
+  -1  retain each scheduling domain's topology-derived value
+  0..32 override every cache_nice_tries comparison
+
+Route all four fair-scheduler consumers through the helper, including ordinary
+hot-task migration, cache-degradation filtering, cache-aware LLC tagging, and
+imbalanced active balancing.  This prevents an experiment from changing only
+one interpretation of the threshold.
+
+This patch is an experimental control, not a proposal for an upstream ABI.  It
+is incremental to the TMAS Linux 7.3.6 patch stack through patch 0007.
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 132bde472..b8280f899 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -87,5 +87,26 @@ static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
+ 
+ __read_mostly unsigned int sysctl_sched_migration_cost	= 500000UL;
++
++/*
++ * Research-only override for sched_domain::cache_nice_tries.
++ *
++ * A negative value preserves the value selected independently for each
++ * scheduling domain by the topology code.  Non-negative values provide a
++ * controlled, system-wide override for scheduler-heuristic experiments.
++ */
++static int sysctl_sched_cache_nice_tries_override = -1;
++
++static inline unsigned int
++sched_cache_nice_tries(const struct sched_domain *sd)
++{
++	int override = READ_ONCE(sysctl_sched_cache_nice_tries_override);
++
++	if (override < 0)
++		return READ_ONCE(sd->cache_nice_tries);
++
++	return (unsigned int)override;
++}
++
+ #ifdef CONFIG_SCHED_TMAS
+ unsigned int sysctl_sched_tmas_enabled = 1;
+ unsigned int sysctl_sched_tmas_enforce = 1;
+@@ -284,7 +305,19 @@ static unsigned int sysctl_numa_balancing_promote_rate_limit = 65536;
+ #endif
+ 
+ #ifdef CONFIG_SYSCTL
++static int sched_cache_nice_tries_min = -1;
++static int sched_cache_nice_tries_max = 32;
++
+ static const struct ctl_table sched_fair_sysctls[] = {
++	{
++		.procname	= "sched_cache_nice_tries_override",
++		.data		= &sysctl_sched_cache_nice_tries_override,
++		.maxlen		= sizeof(sysctl_sched_cache_nice_tries_override),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= &sched_cache_nice_tries_min,
++		.extra2		= &sched_cache_nice_tries_max,
++	},
+ #ifdef CONFIG_SCHED_TMAS
+ #define TMAS_SYSCTL(_name, _var) { .procname = _name, .data = &_var, \
+ 	.maxlen = sizeof(unsigned int), .mode = 0644, \
+@@ -11274,7 +11307,8 @@ static bool migrate_degrades_llc(struct task_struct *p, struct lb_env *env)
+ 	 * than nr_balance_failed to avoid excessive task
+ 	 * migration at the same time.
+ 	 */
+-	if (env->sd->nr_balance_failed >= env->sd->cache_nice_tries + 1)
++	if (env->sd->nr_balance_failed >=
++	    sched_cache_nice_tries(env->sd) + 1)
+ 		return false;
+ 
+ 	/*
+@@ -11441,7 +11475,8 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
+ 		hot = degrades > 0;
+ 	}
+ 
+-	if (!hot || env->sd->nr_balance_failed > env->sd->cache_nice_tries) {
++	if (!hot || env->sd->nr_balance_failed >
++	    sched_cache_nice_tries(env->sd)) {
+ 		if (hot)
+ 			p->sched_task_hot = 1;
+ 		return 1;
+@@ -12389,7 +12424,8 @@ static inline bool llc_balance(struct lb_env *env, struct sg_lb_stats *sgs,
+ 	 * Threshold of cache_nice_tries is set to 1 higher than nr_balance_failed
+ 	 * to avoid excessive task migration at the same time.
+ 	 */
+-	if (env->sd->nr_balance_failed >= env->sd->cache_nice_tries + 1)
++	if (env->sd->nr_balance_failed >=
++	    sched_cache_nice_tries(env->sd) + 1)
+ 		return false;
+ 
+ 	if (sgs->nr_pref_dst_llc &&
+@@ -13789,7 +13825,7 @@ imbalanced_active_balance(struct lb_env *env)
+ 	 * threads on a system with spare capacity
+ 	 */
+ 	if ((env->migration_type == migrate_task) &&
+-	    (sd->nr_balance_failed > sd->cache_nice_tries+2))
++	    (sd->nr_balance_failed > sched_cache_nice_tries(sd) + 2))
+ 		return 1;
+ 
+ 	return 0;
+-- 
+2.43.0

@@ -1,0 +1,249 @@
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 09d90f5ed..749b06734 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -887,6 +887,14 @@ struct task_struct {
+ 	unsigned int			rt_priority;
+ 
+ 	struct sched_entity		se;
++#ifdef CONFIG_SCHED_TMAS
++	u64				tmas_pressure;
++	u32				tmas_dm_context;
++	u8				tmas_dm_last;
++	u8				tmas_dm_streak;
++	u8				tmas_dm_cached;
++	u8				tmas_dm_reuse_left;
++#endif
+ 	struct sched_rt_entity		rt;
+ 	struct sched_dl_entity		dl;
+ 	struct sched_dl_entity		*dl_server;
+diff --git a/init/Kconfig b/init/Kconfig
+index ad592fdf2..0f9f2139f 100644
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -223,6 +223,15 @@ config THREAD_INFO_IN_TASK
+ 
+ menu "General setup"
+ 
++config SCHED_TMAS
++	bool "TMAS cache-aware migration admission (research)"
++	depends on SMP
++	help
++	  Add a scheduler-independent admission gate for proposed task moves.
++	  A platform PMU backend must update task_struct::tmas_pressure with a
++	  recent per-task cache-pressure sample.  This option also exports the
++	  gate to sched_ext as scx_bpf_tmas_admit().
++
+ config BROKEN
+ 	bool
+ 	help
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 4a051764e..2ae7a5214 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4596,6 +4596,14 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+ 	p->se.sum_exec_runtime		= 0;
+ 	p->se.prev_sum_exec_runtime	= 0;
+ 	p->se.nr_migrations		= 0;
++#ifdef CONFIG_SCHED_TMAS
++	p->tmas_pressure		= 0;
++	p->tmas_dm_context		= 0;
++	p->tmas_dm_last		= 0;
++	p->tmas_dm_streak		= 0;
++	p->tmas_dm_cached		= 0;
++	p->tmas_dm_reuse_left		= 0;
++#endif
+ 	p->se.vruntime			= 0;
+ 	p->se.vlag			= 0;
+ 	p->se.rel_deadline		= 0;
+diff --git a/kernel/sched/ext/ext.c b/kernel/sched/ext/ext.c
+index 4b04ed044..3ceb15b50 100644
+--- a/kernel/sched/ext/ext.c
++++ b/kernel/sched/ext/ext.c
+@@ -9422,6 +9422,19 @@ __bpf_kfunc void scx_bpf_dsq_insert_vtime(struct task_struct *p, u64 dsq_id,
+ 	scx_dsq_insert_vtime(sch, p, dsq_id, slice, vtime, enq_flags);
+ }
+ 
++/*
++ * scx_bpf_tmas_admit - apply the same migration gate used by fair.c.
++ * sched_ext policies call this after choosing a destination and fall back to
++ * @src_cpu when it returns false.
++ */
++#ifdef CONFIG_SCHED_TMAS
++__bpf_kfunc bool scx_bpf_tmas_admit(struct task_struct *p, s32 src_cpu,
++				    s32 dst_cpu, u32 path)
++{
++	return tmas_admit(p, src_cpu, dst_cpu, (u8)path);
++}
++#endif
++
+ __bpf_kfunc_end_defs();
+ 
+ BTF_KFUNCS_START(scx_kfunc_ids_enqueue_dispatch)
+@@ -11163,6 +11176,9 @@ __bpf_kfunc struct cgroup *scx_bpf_task_cgroup(struct task_struct *p,
+ __bpf_kfunc_end_defs();
+ 
+ BTF_KFUNCS_START(scx_kfunc_ids_any)
++#ifdef CONFIG_SCHED_TMAS
++BTF_ID_FLAGS(func, scx_bpf_tmas_admit, KF_RCU)
++#endif
+ BTF_ID_FLAGS(func, scx_bpf_task_set_slice, KF_IMPLICIT_ARGS | KF_RCU);
+ BTF_ID_FLAGS(func, scx_bpf_task_set_dsq_vtime, KF_IMPLICIT_ARGS | KF_RCU);
+ BTF_ID_FLAGS(func, scx_bpf_kick_cpu, KF_IMPLICIT_ARGS)
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 327d5f8f4..19b14a22f 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -86,6 +86,55 @@ unsigned int sysctl_sched_base_slice			= 700000ULL;
+ static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
+ 
+ __read_mostly unsigned int sysctl_sched_migration_cost	= 500000UL;
++#ifdef CONFIG_SCHED_TMAS
++unsigned int sysctl_sched_tmas_enabled = 1;
++unsigned int sysctl_sched_tmas_enforce = 1;
++unsigned int sysctl_sched_tmas_pressure_cost_ns = 1;
++unsigned int sysctl_sched_tmas_fixed_cost_ns = 5000;
++unsigned int sysctl_sched_tmas_benefit_per_task_ns = 500000;
++unsigned int sysctl_sched_tmas_dm_streak = 5;
++unsigned int sysctl_sched_tmas_dm_reuse = 5;
++
++bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
++{
++	u64 benefit, cost;
++	u32 context;
++	bool admit;
++
++	if (!READ_ONCE(sysctl_sched_tmas_enabled) || src_cpu == dst_cpu)
++		return true;
++	if (src_cpu < 0 || dst_cpu < 0 || src_cpu >= nr_cpu_ids || dst_cpu >= nr_cpu_ids)
++		return true;
++
++	context = ((u32)src_cpu << 16) ^ ((u32)dst_cpu << 4) ^ path;
++	if (p->tmas_dm_context == context && p->tmas_dm_reuse_left) {
++		p->tmas_dm_reuse_left--;
++		return !READ_ONCE(sysctl_sched_tmas_enforce) || p->tmas_dm_cached;
++	}
++
++	benefit = max_t(int, 0, READ_ONCE(cpu_rq(src_cpu)->nr_running) -
++				       READ_ONCE(cpu_rq(dst_cpu)->nr_running));
++	benefit *= READ_ONCE(sysctl_sched_tmas_benefit_per_task_ns);
++	cost = READ_ONCE(sysctl_sched_tmas_fixed_cost_ns) +
++		READ_ONCE(p->tmas_pressure) *
++		READ_ONCE(sysctl_sched_tmas_pressure_cost_ns);
++	admit = benefit > cost;
++
++	if (p->tmas_dm_context == context && p->tmas_dm_last == admit)
++		p->tmas_dm_streak = min_t(u8, p->tmas_dm_streak + 1, U8_MAX);
++	else
++		p->tmas_dm_streak = 1;
++	p->tmas_dm_context = context;
++	p->tmas_dm_last = admit;
++	if (p->tmas_dm_streak >= READ_ONCE(sysctl_sched_tmas_dm_streak)) {
++		p->tmas_dm_cached = admit;
++		p->tmas_dm_reuse_left = min_t(unsigned int,
++			READ_ONCE(sysctl_sched_tmas_dm_reuse), U8_MAX);
++		p->tmas_dm_streak = 0;
++	}
++	return !READ_ONCE(sysctl_sched_tmas_enforce) || admit;
++}
++#endif
+ 
+ static int __init setup_sched_thermal_decay_shift(char *str)
+ {
+@@ -138,6 +187,19 @@ static unsigned int sysctl_numa_balancing_promote_rate_limit = 65536;
+ 
+ #ifdef CONFIG_SYSCTL
+ static const struct ctl_table sched_fair_sysctls[] = {
++#ifdef CONFIG_SCHED_TMAS
++#define TMAS_SYSCTL(_name, _var) { .procname = _name, .data = &_var, \
++	.maxlen = sizeof(unsigned int), .mode = 0644, \
++	.proc_handler = proc_douintvec }
++	TMAS_SYSCTL("sched_tmas_enabled", sysctl_sched_tmas_enabled),
++	TMAS_SYSCTL("sched_tmas_enforce", sysctl_sched_tmas_enforce),
++	TMAS_SYSCTL("sched_tmas_pressure_cost_ns", sysctl_sched_tmas_pressure_cost_ns),
++	TMAS_SYSCTL("sched_tmas_fixed_cost_ns", sysctl_sched_tmas_fixed_cost_ns),
++	TMAS_SYSCTL("sched_tmas_benefit_per_task_ns", sysctl_sched_tmas_benefit_per_task_ns),
++	TMAS_SYSCTL("sched_tmas_dm_streak", sysctl_sched_tmas_dm_streak),
++	TMAS_SYSCTL("sched_tmas_dm_reuse", sysctl_sched_tmas_dm_reuse),
++#undef TMAS_SYSCTL
++#endif
+ #ifdef CONFIG_CFS_BANDWIDTH
+ 	{
+ 		.procname       = "sched_cfs_bandwidth_slice_us",
+@@ -9948,7 +10010,9 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 
+ 		if (!is_rd_overutilized(this_rq()->rd)) {
+ 			new_cpu = find_energy_efficient_cpu(p, prev_cpu);
+-			if (new_cpu >= 0)
++			if (new_cpu >= 0 &&
++			    (!IS_ENABLED(CONFIG_SCHED_TMAS) ||
++			     tmas_admit(p, prev_cpu, new_cpu, 0)))
+ 				return new_cpu;
+ 			new_cpu = prev_cpu;
+ 		}
+@@ -9982,12 +10046,22 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 	}
+ 
+ 	/* Slow path */
+-	if (unlikely(sd))
+-		return sched_balance_find_dst_cpu(sd, p, cpu, prev_cpu, sd_flag);
++	if (unlikely(sd)) {
++		new_cpu = sched_balance_find_dst_cpu(sd, p, cpu, prev_cpu, sd_flag);
++		if (IS_ENABLED(CONFIG_SCHED_TMAS) &&
++		    !tmas_admit(p, prev_cpu, new_cpu, 0))
++			return prev_cpu;
++		return new_cpu;
++	}
+ 
+ 	/* Fast path */
+-	if (wake_flags & WF_TTWU)
+-		return select_idle_sibling(p, prev_cpu, new_cpu);
++	if (wake_flags & WF_TTWU) {
++		new_cpu = select_idle_sibling(p, prev_cpu, new_cpu);
++		if (IS_ENABLED(CONFIG_SCHED_TMAS) &&
++		    !tmas_admit(p, prev_cpu, new_cpu, 0))
++			return prev_cpu;
++		return new_cpu;
++	}
+ 
+ 	return new_cpu;
+ }
+@@ -11209,6 +11283,11 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
+ 		return 0;
+ 	}
+ 
++#ifdef CONFIG_SCHED_TMAS
++	if (!tmas_admit(p, env->src_cpu, env->dst_cpu, 1))
++		return 0;
++#endif
++
+ 	/*
+ 	 * Aggressive migration if:
+ 	 * 1) active balance
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 8d805aa7c..e90ab67f0 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3156,6 +3156,22 @@ static inline void attach_one_task(struct rq *rq, struct task_struct *p)
+ 
+ extern __read_mostly unsigned int sysctl_sched_nr_migrate;
+ extern __read_mostly unsigned int sysctl_sched_migration_cost;
++#ifdef CONFIG_SCHED_TMAS
++extern unsigned int sysctl_sched_tmas_enabled;
++extern unsigned int sysctl_sched_tmas_enforce;
++extern unsigned int sysctl_sched_tmas_pressure_cost_ns;
++extern unsigned int sysctl_sched_tmas_fixed_cost_ns;
++extern unsigned int sysctl_sched_tmas_benefit_per_task_ns;
++extern unsigned int sysctl_sched_tmas_dm_streak;
++extern unsigned int sysctl_sched_tmas_dm_reuse;
++bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path);
++#else
++static inline bool tmas_admit(struct task_struct *p, int src_cpu,
++			      int dst_cpu, u8 path)
++{
++	return true;
++}
++#endif
+ 
+ extern unsigned int sysctl_sched_base_slice;
+ 

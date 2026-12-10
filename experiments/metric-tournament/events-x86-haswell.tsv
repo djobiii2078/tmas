@@ -1,0 +1,18 @@
+# cpu_models=63
+# pass	name	perf raw config
+# The three TMAS candidates must be co-measured for composite scores.  The
+# runner first tests each event alone and then rejects the run unless this
+# complete group receives non-multiplexed PMU time.
+tmas_candidate	l1_replacement	0x0151
+tmas_candidate	l2_demand_hit	0xc124
+tmas_candidate	xsnp_hitm	0x04d2
+# Haswell-X decomposition used by the physical model.  Keep these as separate
+# non-multiplexed passes; the preflight verifies that every complete group can
+# be scheduled.  Event semantics/encodings must still be checked against the
+# PMU guide for the exact stepping reported by the machine.
+tmas_rw	read_private_l2_hit	0xc124
+tmas_rw	write_private_rfo	0xe224
+tmas_rw	coherence_hitm	0x04d2
+tmas_depth	read_private_l2_miss	0x2124
+tmas_depth	write_private_rfo_miss	0x2224
+tmas_depth	dirty_l2_writeback	0x40f0

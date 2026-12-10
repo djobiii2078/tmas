@@ -1,0 +1,23 @@
+# profile tracking enforcement streak reuse cache_allow cache_cost fixed_cost wakeup load_balance same_llc
+off             0 0 5 0 1 1 1 1 1 1
+observe         1 0 5 0 1 1 1 1 1 1
+full            1 1 5 5 1 1 1 1 1 1
+no-memory       1 1 5 0 1 1 1 1 1 1
+block-memory    1 1 5 5 0 1 1 1 1 1
+no-cache        1 1 5 0 1 0 1 1 1 1
+no-private      1 1 5 0 1 1 1 1 1 1
+no-coherence    1 1 5 0 1 1 1 1 1 1
+coherence-0-no-coherence 1 1 5 5 1 1 1 1 1 1
+no-fixed-cost   1 1 5 0 1 1 0 1 1 1
+wakeup-only     1 1 5 0 1 1 1 1 0 1
+load-balance-only 1 1 5 0 1 1 1 0 1 1
+memory-1        1 1 1 1 1 1 1 1 1 1
+memory-3        1 1 3 3 1 1 1 1 1 1
+memory-5        1 1 5 5 1 1 1 1 1 1
+memory-10       1 1 10 10 1 1 1 1 1 1
+# Cumulative private-read ablation: each row removes everything removed above it.
+progressive-0-full                    1 1 5 5 1 1 1 1 1 1
+progressive-1-no-memory               1 1 5 0 1 1 1 1 1 1
+progressive-2-no-memory-no-coherence  1 1 5 0 1 1 1 1 1 1
+progressive-3-no-memory-no-cache      1 1 5 0 1 0 1 1 1 1
+progressive-4-benefit-only            1 1 5 0 1 0 0 1 1 1

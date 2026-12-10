@@ -1,0 +1,19 @@
+# Intel Haswell-EP/Haswell-X and Broadwell-EP/Broadwell-X
+# (family 6, models 63 and 79).
+# cpu_models=63,79
+# pass	name	perf raw config
+#
+# Keep every row in a pass simultaneous. The preflight rejects unsupported or
+# multiplexed groups. XSNP_HITM has model-specific Intel errata, so it is a
+# candidate to validate, not an assumed ground-truth signal.
+tmas_candidate	l1_replacement	0x0151
+tmas_candidate	l2_demand_hit	0xc124
+tmas_candidate	xsnp_hitm	0x04d2
+# Haswell-X/Broadwell-X physical decomposition. Intel documents these RFO and
+# L2-writeback encodings for both microarchitectures.
+tmas_rw	read_private_l2_hit	0xc124
+tmas_rw	write_private_rfo	0xe224
+tmas_rw	coherence_hitm	0x04d2
+tmas_depth	read_private_l2_miss	0x2124
+tmas_depth	write_private_rfo_miss	0x2224
+tmas_depth	dirty_l2_writeback	0x40f0

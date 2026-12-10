@@ -1,0 +1,41 @@
+From 6d582cf5dca0c3f1474a2e82c99b1bc9317f82ba Mon Sep 17 00:00:00 2001
+Subject: [PATCH] sched/fair: expose migration cost for research sweeps
+
+Linux uses sysctl_sched_migration_cost as the recency threshold for deciding
+whether a task is cache hot, but v7.3.6 does not expose that variable through
+/proc/sys.  Add a research-only sysctl so controlled experiments can sweep the
+threshold without rebuilding the kernel.
+
+The control is expressed in nanoseconds and accepts values from zero through
+one second.  It is an experimental control, not a proposed upstream ABI.
+
+This patch is incremental to the TMAS stack through
+0008-sched-cache-nice-tries-override-7.3.6.patch and must be applied after
+0008.  It can also be rebased onto a stock-only cache-nice research kernel.
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index b3f261cef..aa71cc58c 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -155,8 +155,19 @@ static unsigned int sysctl_numa_balancing_promote_rate_limit = 65536;
+ 
+ #ifdef CONFIG_SYSCTL
+ static int sched_cache_nice_tries_max = 32;
++static unsigned int sched_migration_cost_min;
++static unsigned int sched_migration_cost_max = 1000000000U;
+ 
+ static const struct ctl_table sched_fair_sysctls[] = {
++	{
++		.procname	= "sched_migration_cost_ns",
++		.data		= &sysctl_sched_migration_cost,
++		.maxlen		= sizeof(sysctl_sched_migration_cost),
++		.mode		= 0644,
++		.proc_handler	= proc_douintvec_minmax,
++		.extra1		= &sched_migration_cost_min,
++		.extra2		= &sched_migration_cost_max,
++	},
+ 	{
+ 		.procname	= "sched_cache_nice_tries_override",
+ 		.data		= &sysctl_sched_cache_nice_tries_override,
+-- 
+2.43.0

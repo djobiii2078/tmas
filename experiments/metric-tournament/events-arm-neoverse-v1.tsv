@@ -1,0 +1,6 @@
+# Confirm every raw encoding against the PMU manual for the evaluated core.
+primary	l1d_cache_inval	0x0048
+primary	l1d_cache_refill_inner	0x0044
+primary	l1d_cache_refill_outer	0x0045
+alternative	l1d_cache_refill	0x0003
+alternative	l1d_cache	0x0004

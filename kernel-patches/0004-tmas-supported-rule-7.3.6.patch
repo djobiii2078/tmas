@@ -1,0 +1,156 @@
+From 8d6d17e0000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] sched/tmas: topology-gate coherence and damp private cost
+
+This patch is incremental to
+0001-tmas-linux-7.3.6-eevdf-and-sched-ext.patch.
+
+The metric tournament supports three changes to the admission rule:
+
+  * treat the run-queue imbalance as the dominant, online benefit proxy;
+  * damp the private-cache term (default lambda = 0.30);
+  * make the coherence term identically zero within one LLC.
+
+The architecture sampler supplies separate private and coherence cost
+estimates in nanoseconds.  The default lambda is deliberately provisional and must
+be selected on training data, then evaluated on an independent run.
+
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 749b06734..0a8813f61 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -888,6 +888,7 @@ struct task_struct {
+ 	struct sched_entity		se;
+ #ifdef CONFIG_SCHED_TMAS
+-	u64				tmas_pressure;
++	u64				tmas_private_cost_ns;
++	u64				tmas_coherence_cost_ns;
+ 	u32				tmas_dm_context;
+ 	u8				tmas_dm_last;
+ 	u8				tmas_dm_streak;
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index 2ae7a5214..a40a1d2b8 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -4597,6 +4597,7 @@ static void __sched_fork(u64 clone_flags, struct task_struct *p)
+ 	p->se.nr_migrations		= 0;
+ #ifdef CONFIG_SCHED_TMAS
+-	p->tmas_pressure		= 0;
++	p->tmas_private_cost_ns		= 0;
++	p->tmas_coherence_cost_ns	= 0;
+ 	p->tmas_dm_context		= 0;
+ 	p->tmas_dm_last		= 0;
+ 	p->tmas_dm_streak		= 0;
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index 19b14a22f..db756cb95 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -89,10 +89,14 @@ static unsigned int normalized_sysctl_sched_base_slice	= 700000ULL;
+ __read_mostly unsigned int sysctl_sched_migration_cost	= 500000UL;
+ #ifdef CONFIG_SCHED_TMAS
+ unsigned int sysctl_sched_tmas_enabled = 1;
+ unsigned int sysctl_sched_tmas_enforce = 1;
+-unsigned int sysctl_sched_tmas_pressure_cost_ns = 1;
+-unsigned int sysctl_sched_tmas_fixed_cost_ns = 5000;
++unsigned int sysctl_sched_tmas_private_weight_permille = 300;
++unsigned int sysctl_sched_tmas_coherence_weight_permille = 0;
++unsigned int sysctl_sched_tmas_fixed_cost_ns = 5000;
+ unsigned int sysctl_sched_tmas_benefit_per_task_ns = 500000;
++unsigned int sysctl_sched_tmas_margin_ns = 0;
++unsigned int sysctl_sched_tmas_same_llc_zero = 1;
++unsigned int sysctl_sched_tmas_policy = 0; /* 0=supported, 1=legacy SCAM */
+ unsigned int sysctl_sched_tmas_dm_streak = 5;
+ unsigned int sysctl_sched_tmas_dm_reuse = 5;
+ 
+@@ -100,5 +104,7 @@ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ {
+-	u64 benefit, cost;
++	u64 benefit, fixed_cost, private_cost, coherence_cost, total_cost;
++	u64 src_load, dst_load, slice_ns, legacy_cost_load;
++	s64 legacy_imbalance;
+ 	u32 context;
+ 	bool admit;
+ 
+@@ -119,12 +125,44 @@ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path)
+ 		return !READ_ONCE(sysctl_sched_tmas_enforce) || p->tmas_dm_cached;
+ 	}
+ 
++	/* Online scheduler-side benefit proxy; no post-outcome information. */
+ 	benefit = max_t(int, 0, READ_ONCE(cpu_rq(src_cpu)->nr_running) -
+ 				       READ_ONCE(cpu_rq(dst_cpu)->nr_running));
+ 	benefit *= READ_ONCE(sysctl_sched_tmas_benefit_per_task_ns);
+-	cost = READ_ONCE(sysctl_sched_tmas_fixed_cost_ns) +
+-		READ_ONCE(p->tmas_pressure) *
+-		READ_ONCE(sysctl_sched_tmas_pressure_cost_ns);
+-	admit = benefit > cost;
++
++	fixed_cost = READ_ONCE(sysctl_sched_tmas_fixed_cost_ns);
++	private_cost = READ_ONCE(p->tmas_private_cost_ns);
++	private_cost = div64_u64(private_cost *
++		READ_ONCE(sysctl_sched_tmas_private_weight_permille), 1000);
++
++	/* Same-LLC remote accesses remain LLC-local; do not charge HITM here. */
++	if (READ_ONCE(sysctl_sched_tmas_same_llc_zero) &&
++	    cpus_share_cache(src_cpu, dst_cpu)) {
++		coherence_cost = 0;
++	} else {
++		coherence_cost = READ_ONCE(p->tmas_coherence_cost_ns);
++		coherence_cost = div64_u64(coherence_cost *
++			READ_ONCE(sysctl_sched_tmas_coherence_weight_permille), 1000);
++	}
++
++	total_cost = fixed_cost + private_cost + coherence_cost +
++		READ_ONCE(sysctl_sched_tmas_margin_ns);
++	if (READ_ONCE(sysctl_sched_tmas_policy) == 1) {
++		/*
++		 * Legacy SCAM: compare CFS load imbalance with migration and
++		 * coherence cost converted into the same load units. Unlike the
++		 * supported rule, preserve the same-LLC coherence charge.
++		 */
++		src_load = READ_ONCE(cpu_rq(src_cpu)->cfs.avg.load_avg);
++		dst_load = READ_ONCE(cpu_rq(dst_cpu)->cfs.avg.load_avg);
++		legacy_imbalance = (s64)src_load - (s64)dst_load;
++		slice_ns = p->se.slice ? p->se.slice :
++			normalized_sysctl_sched_base_slice;
++		legacy_cost_load = div64_u64((fixed_cost +
++			READ_ONCE(p->tmas_coherence_cost_ns)) * 1024, slice_ns);
++		admit = legacy_imbalance > (s64)legacy_cost_load;
++	} else {
++		admit = benefit > total_cost;
++	}
+ 
+ 	if (p->tmas_dm_context == context && p->tmas_dm_last == admit)
+@@ -160,8 +198,12 @@ static const struct ctl_table sched_fair_sysctls[] = {
+ 	TMAS_SYSCTL("sched_tmas_enabled", sysctl_sched_tmas_enabled),
+ 	TMAS_SYSCTL("sched_tmas_enforce", sysctl_sched_tmas_enforce),
+-	TMAS_SYSCTL("sched_tmas_pressure_cost_ns", sysctl_sched_tmas_pressure_cost_ns),
++	TMAS_SYSCTL("sched_tmas_private_weight_permille", sysctl_sched_tmas_private_weight_permille),
++	TMAS_SYSCTL("sched_tmas_coherence_weight_permille", sysctl_sched_tmas_coherence_weight_permille),
+ 	TMAS_SYSCTL("sched_tmas_fixed_cost_ns", sysctl_sched_tmas_fixed_cost_ns),
+ 	TMAS_SYSCTL("sched_tmas_benefit_per_task_ns", sysctl_sched_tmas_benefit_per_task_ns),
++	TMAS_SYSCTL("sched_tmas_margin_ns", sysctl_sched_tmas_margin_ns),
++	TMAS_SYSCTL("sched_tmas_same_llc_zero", sysctl_sched_tmas_same_llc_zero),
++	TMAS_SYSCTL("sched_tmas_policy", sysctl_sched_tmas_policy),
+ 	TMAS_SYSCTL("sched_tmas_dm_streak", sysctl_sched_tmas_dm_streak),
+ 	TMAS_SYSCTL("sched_tmas_dm_reuse", sysctl_sched_tmas_dm_reuse),
+ #undef TMAS_SYSCTL
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index e90ab67f0..be5e72b46 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -3159,9 +3159,13 @@ extern __read_mostly unsigned int sysctl_sched_migration_cost;
+ #ifdef CONFIG_SCHED_TMAS
+ extern unsigned int sysctl_sched_tmas_enabled;
+ extern unsigned int sysctl_sched_tmas_enforce;
+-extern unsigned int sysctl_sched_tmas_pressure_cost_ns;
++extern unsigned int sysctl_sched_tmas_private_weight_permille;
++extern unsigned int sysctl_sched_tmas_coherence_weight_permille;
+ extern unsigned int sysctl_sched_tmas_fixed_cost_ns;
+ extern unsigned int sysctl_sched_tmas_benefit_per_task_ns;
++extern unsigned int sysctl_sched_tmas_margin_ns;
++extern unsigned int sysctl_sched_tmas_same_llc_zero;
++extern unsigned int sysctl_sched_tmas_policy;
+ extern unsigned int sysctl_sched_tmas_dm_streak;
+ extern unsigned int sysctl_sched_tmas_dm_reuse;
+ bool tmas_admit(struct task_struct *p, int src_cpu, int dst_cpu, u8 path);
+-- 
+2.43.0

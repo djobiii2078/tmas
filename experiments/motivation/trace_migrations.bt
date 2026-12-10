@@ -1,0 +1,10 @@
+#!/usr/bin/env bpftrace
+
+BEGIN { printf("ts_ns,pid,comm,src,dst,event\n"); }
+tracepoint:sched:sched_migrate_task
+{ printf("%llu,%d,%s,%d,%d,migrate\n", nsecs, args->pid, args->comm, args->orig_cpu, args->dest_cpu); }
+
+/* The instrumentation patch should expose scam:scam_decision with fields:
+ * pid, src_cpu, dst_cpu, allow, memoized, streak, reuse_left, xhitm,
+ * benefit_cycles, cost_cycles, path. Add a second probe here after installing
+ * that patch; keeping stock tracepoint collection usable is intentional. */

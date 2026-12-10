@@ -1,0 +1,86 @@
+From e92130c51c14b74933caf8b522293f99ec9bf2f0 Mon Sep 17 00:00:00 2001
+From: TMAS Authors <tmas@example.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0100
+Subject: [PATCH] sched/tmas: add Intel Broadwell-X PMU profile
+
+Linux identifies Xeon E5 v4 Broadwell-EP processors as Intel family 6 model
+79.  Broadwell-X exposes the selected L1D.REPLACEMENT and
+L2_RQSTS.DEMAND_DATA_RD_HIT events with the same raw encodings used by the
+existing Haswell-X profile.  Accept model 79 and use its 256-KiB private-L2
+capacity bound (4096 64-byte cache lines).
+
+This patch is incremental to 0005 and can also be applied to a tree on which
+0005 is already present.
+
+---
+diff --git a/init/Kconfig b/init/Kconfig
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -233,14 +233,15 @@ config SCHED_TMAS
+ 	  gate to sched_ext as scx_bpf_tmas_admit().
+ 
+ config SCHED_TMAS_PMU_SKYLAKEX
+-	bool "Haswell-X/Skylake-X private-cache sampler for TMAS"
++	bool "Haswell-X/Broadwell-X/Skylake-X private-cache sampler for TMAS"
+ 	depends on SCHED_TMAS && X86_64 && PERF_EVENTS
+ 	default n
+ 	help
+ 	  Attribute CPU-wide L1D.REPLACEMENT and L2_RQSTS.DEMAND_DATA_RD_HIT
+ 	  deltas to the task being switched out and convert the bounded deltas
+ 	  to a per-task private-cache reconstruction-cost estimate.  The raw
+-	  encodings are valid for Intel family 6 models 63 and 85. Initialization
++	  encodings are valid for Intel family 6 models 63, 79, and 85.
++	  Initialization
+ 	  selects the model-specific private-L2 capacity bound and refuses to
+ 	  enable the sampler on any other model. The configuration symbol retains
+ 	  its original name for compatibility with existing TMAS configurations.
+diff --git a/kernel/sched/tmas_pmu_skylakex.c b/kernel/sched/tmas_pmu_skylakex.c
+--- a/kernel/sched/tmas_pmu_skylakex.c
++++ b/kernel/sched/tmas_pmu_skylakex.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Per-task private-cache activity sampler for Intel Haswell-X and Skylake-X.
++ * Per-task private-cache activity sampler for Intel Haswell-X, Broadwell-X,
++ * and Skylake-X.
+  *
+  * Two pinned CPU-wide perf events are sampled immediately before each task is
+  * switched out.  Because kernel, hypervisor, and idle execution are excluded,
+@@ -9,7 +10,7 @@
+  * reconstruction-cost estimate; this prevents a long-running, repeatedly
+  * cycling workload from claiming a working set larger than the cache itself.
+  *
+- * Raw encodings (Intel family 6, models 63 and 85):
++ * Raw encodings (Intel family 6, models 63, 79, and 85):
+  *   0x0151  L1D.REPLACEMENT
+  *   0xc124  L2_RQSTS.DEMAND_DATA_RD_HIT
+  */
+@@ -27,11 +28,13 @@
+ #define TMAS_INTEL_L2_DEMAND_HIT		0xc124ULL
+ #define TMAS_INTEL_FAMILY		6
+ #define TMAS_INTEL_MODEL_HASWELL_X	63
++#define TMAS_INTEL_MODEL_BROADWELL_X	79
+ #define TMAS_INTEL_MODEL_SKYLAKE_X	85
+ #define TMAS_HASWELL_X_L2_LINES		4096
++#define TMAS_BROADWELL_X_L2_LINES	4096
+ #define TMAS_SKYLAKE_X_L2_LINES		16384
+ 
+-/* Both profiles have a 32-KiB L1D; tmas_pmu_init() selects the L2 bound. */
++/* All profiles have a 32-KiB L1D; tmas_pmu_init() selects the L2 bound. */
+ unsigned int sysctl_sched_tmas_pmu_ready_cpus;
+ unsigned int sysctl_sched_tmas_l1_lines_max = 512;
+ unsigned int sysctl_sched_tmas_l2_lines_max;
+@@ -220,6 +223,11 @@ static int __init tmas_pmu_init(void)
+ 		sysctl_sched_tmas_l2_lines_max = TMAS_HASWELL_X_L2_LINES;
+ 		pr_warn("TMAS: Haswell-X L2_RQSTS event is subject to HSD78/HSM80; validate next-page-prefetcher bias\n");
+ 		break;
++	case TMAS_INTEL_MODEL_BROADWELL_X:
++		tmas_pmu_profile = "Broadwell-X";
++		sysctl_sched_tmas_l2_lines_max = TMAS_BROADWELL_X_L2_LINES;
++		pr_info("TMAS: validate Broadwell-X PMU signals on the installed stepping before paper runs\n");
++		break;
+ 	case TMAS_INTEL_MODEL_SKYLAKE_X:
+ 		tmas_pmu_profile = "Skylake-X";
+ 		sysctl_sched_tmas_l2_lines_max = TMAS_SKYLAKE_X_L2_LINES;
+--
+2.43.0
